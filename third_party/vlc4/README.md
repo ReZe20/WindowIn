@@ -157,3 +157,78 @@ update_output: 720x1280 bit8 → 建纹理 BGRA8
 对照主工程 MF（§94，433 拍、全是新内容）：私有**下限单调上移 449→532**（0.24MB/拍），
 一直没平过。这才是两者的真实差别。
 
+
+---
+
+## 装进主工程试跑（2026-11-10，第 4 套后端 `WDY_VLC4=1`）
+
+分支 `feat/vlc4`。**默认路径一行行为都没变**：不设 `WDY_VLC4=1` 时 VLC4 的 dll 连加载都不加载
+（冒烟实测 `vlc4:` 日志 0 行）。打开方式：
+
+```bash
+# 还要把「设置 → 程序 → 硬件解码」关掉：SetMode 的 software 分支才选得到第四档
+WDY_VLC4=1 WDY_VLC4_DIR=<repo>/third_party/vlc4/win-x64 ./WinDouYin.exe
+```
+
+### 落地方式（没有重写舞台）
+
+工程本来就有三套后端（`MediaPlayerElement` / libVLC 3 vmem / MF Source Reader），
+`StagePlayer` 是统一门面。所以只加了第四档，业务侧 35 处 `_player.PlaybackSession` 一行未动：
+
+| 新增/改动 | 作用 |
+|---|---|
+| `Controls/Vlc4/Vlc4Native.cs` | libVLC 4 的 P/Invoke 面 + 运行时定位（从程序目录往上找 `third_party/vlc4/win-x64`） |
+| `Controls/Vlc4/Vlc4Playback.cs` | 第四套后端，公共面与 `VlcPlayback` 对齐；状态/时间用 200ms 轮询（4.0 删了 `event_attach`，不碰 cbs ABI） |
+| `Controls/Vlc4Presenter.cs` | `SwapChainPanel` + 自建 D3D11 设备/交换链，`ISwapChainPanelNative` 挂载（GUID `63AAD0B8…`） |
+| `Controls/StagePlayer.cs` | `PlaybackBackend.Vlc4` + 各 switch 分支 + `WDY_VLC4=1` 选择 |
+| `Controls/MfStageControl.xaml(.cs)` | `VideoHost` 里加 `Vlc4Frame`，可见性、幕布双保险同步 |
+| `WinDouYin.csproj` | `Vortice.Direct3D11 3.8.2`（纯托管 COM 绑定，无原生负载） |
+
+Uno 档：新增的三个文件都有 `#if HAS_UNO` 空壳，共享的 `StagePlayer` 两边都能过类型检查。
+
+### 实测：真的出画了
+
+`window_cb` 上报 1418×909（窗口 1.25 缩放）→ `update_output` 建 BGRA8 纹理 →
+`swap` 回调 5 秒内 47 帧、25 秒 897 帧（`vlc4: raw=… · 帧 N`），抓屏确认 XAML 弹幕/点赞层
+正确叠在视频画面上，没有黑屏、没有 Z 序问题。**零拷贝链路在 WinUI 3 里是通的。**
+
+### 卡死：一个真实的死锁，已修
+
+刷到第 24 条时 UI 线程完全冻住（后台 `mem:`/`vq:` 还在写，说明只是 DispatcherQueue 停了）。
+
+根因：换源要重建 player，而 `ClosePlayer()` **在 `lock (_gate)` 里调 `libvlc_media_player_release`**；
+release 会等 vout 线程退出，vout 线程此刻正卡在 `OnSwap`/`OnSelectPlane` 的 `lock (_gate)` 上——
+UI 等 vout、vout 等 UI，互等。
+
+修法三条，缺一不可：
+1. `release` / `set_pause` / `set_time` / `set_rate` / `set_volume` / `play` 全部移到**锁外**（只取句柄快照）；
+2. vout 回调改用独立的 `_renderGate`，UI 线程绝不持它；
+3. `Open` 里 `play` 也要在锁外（它会启动 vout，回调随时回来）。
+
+修完同样 40 次换台**全部跑完**，无异常。
+
+### 但内存更差了，这才是结论
+
+省内存档、单管线、刷 40 条（与主工程 §94 同口径 `vq:` 分桶）：
+
+| 换台 | 私有 | `1~8M` | `≥8M` |
+|---|---|---|---|
+| 0 | 134MB | 68MB/21 | 45MB/3 |
+| 9 | 602MB | 181MB/62 | 360MB/11 |
+| 21 | 613MB | 186MB/65 | 346MB/9 |
+| 39 | 665MB | 167MB/62 | 405MB/13 |
+| 停手 30s | **505MB** | 164MB/61 | 244MB/8 |
+
+对照 MF（§94，同档 40 条）：私有 **446MB**、`1~8M` 约 100MB、`≥8M` 12 块。
+**VLC4 在主工程里反而多占 150~250MB**——VLC 自己的 picture pool + 两枚舞台各一套
+D3D11 设备/交换链，把控制台探针那 320MB 的「省」全吃回去还倒贴。
+
+`1~8M` 确实不再单调涨（68→180 后稳住），但**总量更高且波动更大**（586~704MB 来回晃）。
+所以这条路在当前架构下**不划算**：为了「不涨」付出 200MB 常驻，不如继续用 MF + 单管线。
+
+### 顺带两条口径
+
+- 主工程换台时那条 `HttpRangeStream` 仍在预取（VLC4 是自己直连取流），等于每条视频下两份；
+  真要继续做，得让 VLC4 档跳过 MF 装载链。
+- 测试期间会临时把 `UseHardwareDecoding` 改成 `False`（`SetMode` 靠它选软件后端），
+  **跑完必须还原**：不还原会让默认启动直接掉进 libVLC 3 CPU 软解，看起来就像「程序卡死」。

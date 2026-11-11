@@ -400,3 +400,56 @@ BGRA8 直画后缓冲，就是这条架构的地板。
 注意：**这一轮的绝对值不能和上一轮 150 条的「368MB」直接比**——两次 feed 不同，
 `≥8M` 桶相差 124MB（那 7~10 块就是硬解 DPB，跟视频分辨率走）。同内容对比只能用
 `Vlc4Probe` 那种「42 条唯一内容跑 3 轮」的口径。
+
+---
+
+## 第四轮：Uno 档能不能推到 VLC 4？——能，vmem 还在（2026-11-11）
+
+Uno 档现在走 **LibVLCSharp（3.10）+ vmem**，Windows 档走**自写 P/Invoke（4.0）+ D3D11 输出回调**，
+两套 ABI 不能同源。要统一，第一个问题是：**VLC 4 还认不认老的 vmem 回调**。
+
+### 先看导出表
+
+```
+libvlc_video_set_callbacks          导出（1 处）
+libvlc_video_set_format_callbacks   导出（1 处）
+libvlc_video_set_output_callbacks   导出（1 处）
+```
+
+导出不等于能用，所以又写了个 headless 探针（`vmemtest`，不建窗口）跑真片：
+
+```
+libvlc 4.0.0-dev Otto Chriek
+set_callbacks rc=0 · play rc=0
+format: 640x360 chroma=RV32 pitch=2560
+  t=1.0s 状态=2 帧=32  …  t=6.0s 状态=2 帧=183
+结论：帧=183 尺寸=640x360 pitch=2560
+```
+
+**183 帧 / 6 秒 ≈ 30fps，format → lock → unlock → display 全链路通。**
+所以 Uno 档不需要 GL 上下文，继续用「CPU 帧 → Skia」那条路就能上 VLC 4。
+
+### 已经落地的地基
+
+`Vlc4Native` 去掉 `#if !HAS_UNO`，改成三个平台共用：
+
+- `EnsureLoaded` 按平台找 `libvlc.dll` / `libvlc.so`（含 soname `libvlc.so.12`）/ `libvlc.dylib`，
+  目录认 `third_party/vlc4/{win-x64,linux-x64,linux-arm64,osx-x64,osx-arm64}`；
+- `NativeLibrary.SetDllImportResolver` 把已加载的句柄喂给 `DllImport("libvlc")`——
+  否则发行包只有 soname，`libvlc.so` 这个名字根本不存在；
+- Win32 那三枚（`CoInitializeEx` / `CreateMutexW` / `CloseHandle`）收进 `#if WINDOWS`；
+- 补上 vmem 的四枚回调绑定。
+
+两档 `dotnet build` 都是 0 错误，**Windows 行为一行没变**。
+
+### 还没做的（下一步）
+
+Uno 侧的 `Vlc4FrameHost : SKCanvasElement, IFrameHost`。两条路：
+
+1. **把 `Vlc4Playback` 抬成跨平台**（推荐）：它已经有轮询、时间刻度自校准、
+   换源重建 player、音量/速率/seek 那一整套；把 `Vlc4Presenter` 换成接口
+   （D3D11 直画 / vmem 两个实现），Uno 侧只写一个 vmem sink + SKBitmap。
+2. **照着 `VlcFrameHost` 另写一份**：快，但播放控制逻辑要复制一遍，
+   以后两边改参数容易对不齐——正是注释里踩过的那类账。
+
+没在 Linux 上实机跑过（本机只有 Windows），所以这一步停在"两档都编得过"。

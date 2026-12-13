@@ -1,0 +1,60 @@
+WinDouYin — 第三方组件声明 / Third-Party Notices
+=================================================
+
+本文件随安装包分发。逐文件版本、来源与 SHA-256 的机器可读清单见
+WinDouYin.Mpv 包内 build/manifest.json；LGPL-2.1 完整条款见同目录 LGPL-2.1.txt。
+
+1. FFmpeg 8.1.2（LGPL-2.1-or-later）
+------------------------------------
+随包 DLL：avcodec-62.dll、avformat-62.dll、avfilter-11.dll、avutil-60.dll、
+          swresample-6.dll、swscale-9.dll、avdevice-62.dll 等。
+运行时由 windouyin_player.dll 按名称动态加载（LoadLibrary），不静态链接。
+
+许可：LGPL-2.1-or-later。完整条款见 LGPL-2.1.txt。
+
+源码获取（按下列地址下载并用 SHA-256 核对；与发布二进制的逐文件对应关系
+见 build/manifest.json）：
+
+  ● 首选 —— 与本安装包同一 GitHub Release 页面的源码资产：
+    https://github.com/ReZe20/WinDouYin/releases
+    （进入你正在下载的这个版本，下载其中的 ffmpeg_8.1.2.orig.tar.xz）
+
+  ● 备选 —— Debian pool 上游原文件（同样的源码，同一份哈希）：
+    https://mirrors.tuna.tsinghua.edu.cn/debian/pool/main/f/ffmpeg/ffmpeg_8.1.2.orig.tar.xz
+
+  文件名：ffmpeg_8.1.2.orig.tar.xz     大小：11,710,924 字节
+  SHA-256：464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c
+
+编译参数（取自 DLL 内嵌的 configuration 字符串，与 manifest 的 gpl=false /
+nonfree=false 一致）：
+  --prefix=/c/ffmpeg8 --enable-shared --disable-static --disable-programs
+  --disable-doc --disable-gpl --disable-nonfree --disable-autodetect
+  --enable-schannel --enable-d3d11va --enable-dxva2 --disable-vaapi
+  --disable-vdpau --disable-vulkan
+未启用 GPL 组件（configure 阶段即 --disable-gpl，无 libx264 编码器）。
+
+2. ANGLE（libEGL.dll / libGLESv2.dll）
+-------------------------------------
+许可：BSD-3-Clause
+来源：Microsoft VS Code 261c84cb1e 随附的 Chromium ANGLE 构建；
+      manifest 的 angleSource 字段有记录。
+
+3. 其余随包原生件
+------------------
+libass、libbluray、libstdc++、libharfbuzz、libglib 等保留各自原许可证，
+版本、来源与 SHA-256 逐项见 build/manifest.json。
+
+4. mpv / libmpv（不在当前安装包内）
+-----------------------------------
+发布档案 TrimUnshippedPayload 已摘除 libmpv-2.dll，所以安装包不含 mpv。
+来源记录仍留在包内：mpv 0.42.0 自建自 Debian pool，
+  https://mirrors.tuna.tsinghua.edu.cn/debian/pool/main/m/mpv/mpv_0.42.0.orig.tar.gz
+  下载文件 SHA-256：
+    8e5f930836acbc702c0057cbe0674d821ad0bc9bedb31b05eb034c4e4af13cdc
+  补丁：patches/mpv-0.42-auto-crop.patch、mpv-0.42-d3d11vpp-source-rect.patch
+
+修改与源码获取
+--------------
+FFmpeg 库源码未作修改（manifest 未记录 FFmpeg 补丁）。如需获取或重建对应
+二进制，按第 1 节的 URL 下载源码并用给定 SHA-256 核对。
+本声明不构成许可条款的修改；条款以 LGPL-2.1.txt 原文为准。

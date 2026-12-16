@@ -198,6 +198,12 @@ internal static class Program
 
     private static string? FindFfmpegDir(string repoRoot)
     {
+        // 2026-12-16 起 FFmpeg 运行时在 <repo>/native/ffmpeg/win-x64（不再跟随 WinDouYin.Mpv 包）
+        string bundled = Path.Combine(repoRoot, "native", "ffmpeg", "win-x64");
+        if (Directory.Exists(bundled) && File.Exists(Path.Combine(bundled, "avcodec-62.dll")))
+        {
+            return bundled;
+        }
         string mpv = Path.Combine(repoRoot, ".nuget-packages", "windouyin.mpv");
         if (!Directory.Exists(mpv))
         {

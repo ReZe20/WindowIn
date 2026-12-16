@@ -127,6 +127,8 @@ std::wstring Ffmpeg::discover_directory() {
     std::wstring exedir = exe_dir();
     if (!exedir.empty()) {
         push_unique(candidates, exedir);
+        // 随包副本：native/ffmpeg/win-x64 被拷到输出根下的 ffmpeg/
+        push_unique(candidates, exedir + L"\\ffmpeg");
         push_unique(candidates, exedir + L"\\runtimes\\win-x64\\native");
         push_unique(candidates, exedir + L"\\native");
     }
@@ -136,6 +138,8 @@ std::wstring Ffmpeg::discover_directory() {
     if (!exedir.empty()) add_ancestors(roots, exedir);
     if (!cwd().empty()) add_ancestors(roots, cwd());
     for (const auto& root : roots) {
+        // 开发树：<repo>/native/ffmpeg/win-x64；旧的 WinDouYin.Mpv 位置留作回退
+        push_unique(candidates, root + L"\\native\\ffmpeg\\win-x64");
         push_unique(candidates, root + L"\\WinDouYin.Mpv\\native\\win-x64");
         push_unique(candidates, root + L"\\WinDouYin.Mpv\\native");
         push_unique(candidates, root + L"\\runtimes\\win-x64\\native");

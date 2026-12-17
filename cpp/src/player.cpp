@@ -2,12 +2,61 @@
 // Player state machine implementation. Keep comments ASCII.
 #include "player.h"
 #include "native_log.h"
+#include "native_stats.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <optional>
+#include <string>
 #include <vector>
 #include <windows.h>
+#include <psapi.h>
 
 namespace wdy {
+
+namespace {
+
+constexpr int kPreloadMiniPoolSurfaces = 6;
+constexpr size_t kPreloadSpoolCapBytes = 8 * 1024 * 1024;
+constexpr ULONGLONG kPreloadFirstFrameTimeoutMs = 5000;
+
+long long current_private_bytes() {
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)))
+        return static_cast<long long>(pmc.PrivateUsage);
+    return 0;
+}
+
+// Rough size of a full D3D11VA surface pool for this stream (NV12 1.5 B/px).
+// Measured pool surfaces: 1080p 28 (extra 8 + 20), 4K 32 (extra 16 + 16).
+// Used only to decide whether to wait for the outgoing page's pool release.
+long long estimate_full_pool_bytes(uint32_t width, uint32_t height) {
+    uint32_t long_side = std::max(width, height);
+    int extra = long_side >= 3000 ? 16 : (long_side >= 1900 ? 12 : 8);
+    int surfaces = extra + (long_side >= 3000 ? 16 : 20);
+    return static_cast<long long>(width) * height * 3 / 2 * surfaces;
+}
+
+// The outgoing page releases its full decoder asynchronously on its own
+// worker thread. Wait briefly for that release so a new full pool is not
+// allocated on top of the old one (keeps the switch peak under the hard cap).
+void wait_for_promote_headroom(uint32_t width, uint32_t height) {
+    const char* env = std::getenv("WDY_PROMOTE_GATE_MB");
+    long long limit_mb = 960;
+    if (env) {
+        long long v = std::atoll(env);
+        if (v <= 0) return;       // WDY_PROMOTE_GATE_MB=0 disables the wait
+        if (v > 0) limit_mb = v;
+    }
+    const long long limit = limit_mb * 1024 * 1024;
+    const long long reserve = estimate_full_pool_bytes(width, height);
+    ULONGLONG start = GetTickCount64();
+    while (current_private_bytes() + reserve > limit && GetTickCount64() - start < 250) {
+        Sleep(5);
+    }
+}
+
+} // namespace
 
 struct Player::State {
     DemuxWorker demux;
@@ -34,7 +83,20 @@ struct Player::State {
     bool seek_in_flight = false;
     std::chrono::steady_clock::time_point seek_started{};
     bool waiting_for_keyframe = false;
+    // 票据续播：解出来的帧可能从更早的关键帧开始，先丢掉 target 之前的帧
+    // 再把时钟钉到 target，避免回滑后从片头/上一个关键帧重新播一遍。
+    double drop_to = -1.0;
     bool first_frame = false;
+    bool suspended = false;
+    // 保险票据：suspend 时扣下已经打开的 Demuxer（AVFormatContext + range 会话），
+    // resume 时直接 seek 回原地续播，不必重走网络 open/find_stream_info。
+    std::shared_ptr<Demuxer> parked_demux;
+    double parked_pos = 0.0;
+
+    State() { bump_counter(stats().sources, stats().sources_peak, 1); }
+    ~State() { bump_counter(stats().sources, stats().sources_peak, -1); }
+    State(const State&) = delete;
+    State& operator=(const State&) = delete;
 
     double media_time() const {
         auto us = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_start).count();
@@ -146,26 +208,30 @@ struct Player::State {
     }
 };
 
-Player::Player() = default;
-Player::~Player() { stop(); }
+Player::Player() { bump_counter(stats().players, stats().players_peak, 1); }
+Player::~Player() { stop(); bump_counter(stats().players, stats().players_peak, -1); }
 
 bool Player::open(const std::string& path, const PlayerConfig& config, double volume) {
     config_ = config; volume_ = volume;
-    state_.reset(); pending_seek_.reset(); pending_content_rect_.reset(); last_error_.clear();
+    state_.reset(); preload_.reset(); d3d11_.reset();
+    suspended_ = false;
+    cancel_flag_.store(false);
+    path_ = path;
+    pending_seek_.reset(); pending_content_rect_.reset(); last_error_.clear();
     auto open_t0 = std::chrono::steady_clock::now();
     auto ms_since = [](std::chrono::steady_clock::time_point t) {
         return std::chrono::duration<double, std::milli>(
                    std::chrono::steady_clock::now() - t).count();
     };
     try {
-        Demuxer demuxer = Demuxer::open(path);
+        auto demuxer = std::make_shared<Demuxer>(Demuxer::open(path));
         double t_demux = ms_since(open_t0);
-        const StreamInfo* v = demuxer.info().video();
+        const StreamInfo* v = demuxer->info().video();
         if (!v) throw std::runtime_error("no video stream");
-        const StreamInfo* a = demuxer.info().audio();
+        const StreamInfo* a = demuxer->info().audio();
         AVStream *vstream = nullptr, *astream = nullptr;
-        for (unsigned i = 0; i < demuxer.context()->nb_streams; ++i) {
-            AVStream* s = demuxer.context()->streams[i];
+        for (unsigned i = 0; i < demuxer->context()->nb_streams; ++i) {
+            AVStream* s = demuxer->context()->streams[i];
             if (!s) continue;
             if (s->index == v->index) vstream = s;
             if (a && s->index == a->index) astream = s;
@@ -173,17 +239,17 @@ bool Player::open(const std::string& path, const PlayerConfig& config, double vo
         if (!vstream) throw std::runtime_error("no video AVStream");
 
         auto t_after_demux = std::chrono::steady_clock::now();
-        auto d3d11 = D3d11Context::create();
+        d3d11_ = D3d11Context::create();
         double t_ctx = ms_since(t_after_demux);
         AVRational fps = v->frame_rate;
         DXGI_RATIONAL dxfps{ (UINT)std::max(1, fps.num), (UINT)std::max(1, fps.den) };
-        auto renderer = D3d11Renderer::create_for_composition(*d3d11, config.width, config.height,
+        auto renderer = D3d11Renderer::create_for_composition(*d3d11_, config.width, config.height,
                                                                v->width, v->height, dxfps);
         renderer.set_matrix_transform(config.scale_x, config.scale_y);
         double t_renderer = ms_since(t_after_demux);
         // Decoder on a CLONE sharing the same device + gate.
         auto t_before_decoder = std::chrono::steady_clock::now();
-        auto video_decoder = D3d11vaDecoder::create(vstream, d3d11->clone());
+        auto video_decoder = D3d11vaDecoder::create(vstream, d3d11_->clone());
         double t_decoder = ms_since(t_before_decoder);
 
         auto state = std::make_unique<State>();
@@ -197,7 +263,7 @@ bool Player::open(const std::string& path, const PlayerConfig& config, double vo
         state->wall_start = std::chrono::steady_clock::now();
 
         // Audio: decoder + sink (sink failure -> silent playback, matches rust).
-        if (astream) {
+        if (astream && !std::getenv("WDY_DIAG_NO_AUDIO")) {
             try { state->audio_decoder = std::make_unique<AudioDecoder>(AudioDecoder::create(astream)); }
             catch (...) { state->audio_decoder.reset(); }
         }
@@ -206,7 +272,7 @@ bool Player::open(const std::string& path, const PlayerConfig& config, double vo
             catch (...) { state->audio_sink.reset(); }
         }
         auto t_before_threads = std::chrono::steady_clock::now();
-        state->demux = DemuxWorker::spawn(std::move(demuxer), config.max_packet_bytes, 32*1024*1024);
+        state->demux = DemuxWorker::spawn(demuxer, config.max_packet_bytes, 32*1024*1024);
         state->demux_cancel = state->demux.cancel_handle();
         state->decode = DecodeWorker::spawn(std::move(video_decoder), std::max((size_t)1, config.max_video_frames));
         state_.reset();
@@ -214,12 +280,360 @@ bool Player::open(const std::string& path, const PlayerConfig& config, double vo
         apply_pending_content_rect();
         apply_super_resolution();
         state_->set_paused(paused_);
+        stats().sources_created.fetch_add(1);
         native_log("open %.80s: demux=%.0fms ctx=%.0fms renderer=%.0fms decoder=%.0fms "
                    "threads=%.0fms total=%.0fms",
                    path.c_str(), t_demux, t_ctx, t_renderer, t_decoder,
                    ms_since(t_before_threads), ms_since(open_t0));
         return true;
-    } catch (const std::exception& e) { last_error_ = e.what(); return false; }
+    } catch (const std::exception& e) { last_error_ = e.what(); d3d11_.reset(); return false; }
+}
+
+struct Player::PreloadState {
+    std::string path;
+    std::shared_ptr<Demuxer> demuxer;
+    std::unique_ptr<D3d11Renderer> renderer;
+    std::optional<D3d11vaDecoder> decoder;
+    std::vector<PacketItem> spool;
+    size_t spool_bytes = 0;
+    bool handoff_ready = true;
+    bool has_frame = false;
+    int video_index = -1;
+    int audio_index = -1;
+    uint32_t video_width = 0, video_height = 0;
+    double time_base = 0.0;
+    double duration = 0.0;
+    double first_pts_seconds = 0.0;
+    PlayerConfig config;
+    double volume = 100.0;
+};
+
+bool Player::open_preload(const std::string& path, const PlayerConfig& config, double volume) {
+    config_ = config; volume_ = volume;
+    state_.reset(); preload_.reset(); d3d11_.reset();
+    suspended_ = false;
+    cancel_flag_.store(false);
+    path_ = path;
+    pending_seek_.reset(); pending_content_rect_.reset(); last_error_.clear();
+    paused_ = true;
+    try {
+        auto demuxer = std::make_shared<Demuxer>(Demuxer::open(path));
+        const StreamInfo* v = demuxer->info().video();
+        if (!v) throw std::runtime_error("no video stream");
+        const StreamInfo* a = demuxer->info().audio();
+        AVStream* vstream = nullptr;
+        for (unsigned i = 0; i < demuxer->context()->nb_streams; ++i) {
+            AVStream* s = demuxer->context()->streams[i];
+            if (!s) continue;
+            if (s->index == v->index) vstream = s;
+        }
+        if (!vstream) throw std::runtime_error("no video AVStream");
+
+        d3d11_ = D3d11Context::create();
+        AVRational fps = v->frame_rate;
+        DXGI_RATIONAL dxfps{ (UINT)std::max(1, fps.num), (UINT)std::max(1, fps.den) };
+        auto renderer = D3d11Renderer::create_for_composition(*d3d11_, config.width, config.height,
+                                                               v->width, v->height, dxfps);
+        renderer.set_matrix_transform(config.scale_x, config.scale_y);
+
+        auto pre = std::make_unique<PreloadState>();
+        pre->path = path;
+        pre->demuxer = std::move(demuxer);
+        pre->renderer = std::make_unique<D3d11Renderer>(std::move(renderer));
+        pre->video_index = v->index;
+        pre->audio_index = a ? a->index : -1;
+        pre->video_width = v->width;
+        pre->video_height = v->height;
+        pre->time_base = av_ratio(v->time_base);
+        pre->duration = v->duration_seconds;
+        pre->config = config;
+        pre->volume = volume;
+        pre->decoder.emplace(D3d11vaDecoder::create(vstream, d3d11_->clone(), kPreloadMiniPoolSurfaces));
+
+        const Ffmpeg& ff = Ffmpeg::ensure_loaded();
+        const FfmpegApi& api = ff.api();
+        AVPacket* pkt = api.av_packet_alloc();
+        if (!pkt) throw std::runtime_error("av_packet_alloc returned null");
+        bool waiting_keyframe = true;
+        ULONGLONG deadline = GetTickCount64() + kPreloadFirstFrameTimeoutMs;
+        try {
+            while (!pre->has_frame) {
+                if (cancel_flag_.load() || GetTickCount64() > deadline) break;
+                PacketRead r;
+                try { r = pre->demuxer->read_packet(pkt); }
+                catch (const std::exception&) { break; }
+                if (r == PacketRead::Eof) break;
+                if (r == PacketRead::Again) { Sleep(1); continue; }
+                int si = pkt->stream_index;
+                if (si != pre->video_index && si != pre->audio_index) {
+                    api.av_packet_unref(pkt);
+                    continue;
+                }
+                if (pre->handoff_ready) {
+                    size_t sz = pkt->size > 0 ? (size_t)pkt->size : 0;
+                    if (pre->spool_bytes + sz > kPreloadSpoolCapBytes) {
+                        pre->handoff_ready = false;
+                        pre->spool.clear();
+                        pre->spool_bytes = 0;
+                    } else {
+                        AVPacket* copy = api.av_packet_clone(pkt);
+                        if (copy) {
+                            pre->spool.emplace_back(copy, 0, &ff);
+                            pre->spool_bytes += sz;
+                        } else {
+                            pre->handoff_ready = false;
+                        }
+                    }
+                }
+                if (si == pre->video_index) {
+                    if (waiting_keyframe) {
+                        if ((pkt->flags & 0x0001) == 0) {
+                            api.av_packet_unref(pkt);
+                            continue;
+                        }
+                        waiting_keyframe = false;
+                    }
+                    try { pre->decoder->send_packet(pkt); }
+                    catch (const std::exception&) {
+                        try { pre->decoder->flush_buffers(); } catch (...) {}
+                    }
+                    api.av_packet_unref(pkt);
+                    for (;;) {
+                        try {
+                            DecodedFrame frame = pre->decoder->receive_frame();
+                            auto tex = frame.d3d11_texture();
+                            if (tex.ptr) {
+                                pre->renderer->render(reinterpret_cast<ID3D11Texture2D*>(tex.ptr),
+                                                      (uint32_t)tex.slice);
+                                pre->first_pts_seconds = (double)frame.pts() * pre->time_base;
+                                pre->has_frame = true;
+                            }
+                            if (pre->has_frame) break;
+                        } catch (const D3d11vaDecoder::FrameUnavailable&) { break; }
+                    }
+                } else {
+                    api.av_packet_unref(pkt);
+                }
+            }
+        } catch (...) {
+            api.av_packet_free(&pkt);
+            throw;
+        }
+        api.av_packet_free(&pkt);
+        if (!pre->has_frame) {
+            last_error_ = "preload: no first frame decoded";
+            return false;
+        }
+        // First frame is already presented into the swapchain; the mini
+        // decoder and its 6-surface pool are no longer needed. Drop cached
+        // input views first (they pin decoded slices), then the decoder.
+        pre->renderer->release_input_views();
+        pre->decoder.reset();
+        pre->renderer->trim_device_memory();
+        double spool_mb = (double)pre->spool_bytes / (1024.0 * 1024.0);
+        bool handoff = pre->handoff_ready;
+        double first = pre->first_pts_seconds;
+        preload_ = std::move(pre);
+        native_log("preload %.80s: mini=%d spool=%.1fMB handoff=%d first=%.2fs",
+                   path.c_str(), kPreloadMiniPoolSurfaces, spool_mb, handoff ? 1 : 0, first);
+        return true;
+    } catch (const std::exception& e) {
+        last_error_ = e.what();
+        preload_.reset();
+        d3d11_.reset();
+        return false;
+    }
+}
+
+bool Player::can_promote() const {
+    return preload_ && !state_ && preload_->handoff_ready && preload_->has_frame;
+}
+
+bool Player::promote(double volume) {
+    if (!preload_ || state_) { last_error_ = "promote: no preload ticket"; return false; }
+    if (!preload_->handoff_ready) { last_error_ = "promote: packet spool overflow"; return false; }
+    try {
+        wait_for_promote_headroom(preload_->video_width, preload_->video_height);
+        Demuxer& demuxer = *preload_->demuxer;
+        AVStream *vstream = nullptr, *astream = nullptr;
+        for (unsigned i = 0; i < demuxer.context()->nb_streams; ++i) {
+            AVStream* s = demuxer.context()->streams[i];
+            if (!s) continue;
+            if (s->index == preload_->video_index) vstream = s;
+            if (s->index == preload_->audio_index) astream = s;
+        }
+        if (!vstream) throw std::runtime_error("promote: no video AVStream");
+        if (!d3d11_) d3d11_ = D3d11Context::create();
+        auto video_decoder = D3d11vaDecoder::create(vstream, d3d11_->clone());
+
+        auto state = std::make_unique<State>();
+        state->renderer = std::move(preload_->renderer);
+        state->video_index = preload_->video_index;
+        state->audio_index = preload_->audio_index;
+        state->video_width = preload_->video_width;
+        state->video_height = preload_->video_height;
+        state->time_base = preload_->time_base;
+        state->duration = preload_->duration;
+        state->max_audio_seconds = std::max(0.1, config_.max_audio_seconds);
+        state->wall_start = std::chrono::steady_clock::now();
+        state->first_frame = true; // preload first frame is already on the swapchain
+        state->position = std::max(0.0, preload_->first_pts_seconds);
+        state->clock_base = 0.0;
+        volume_ = volume;
+        if (astream && !std::getenv("WDY_DIAG_NO_AUDIO")) {
+            try { state->audio_decoder = std::make_unique<AudioDecoder>(AudioDecoder::create(astream)); }
+            catch (...) { state->audio_decoder.reset(); }
+        }
+        if (state->audio_decoder) {
+            try { state->audio_sink = AudioSink::create(48000, 2); state->audio_sink->set_volume(volume); }
+            catch (...) { state->audio_sink.reset(); }
+        }
+        auto prefix = std::move(preload_->spool);
+        state->demux = DemuxWorker::spawn(preload_->demuxer, config_.max_packet_bytes,
+                                          32 * 1024 * 1024, std::move(prefix));
+        state->demux_cancel = state->demux.cancel_handle();
+        state->decode = DecodeWorker::spawn(std::move(video_decoder),
+                                            std::max((size_t)1, config_.max_video_frames));
+        preload_.reset();
+        state_ = std::move(state);
+        paused_ = true;
+        apply_pending_content_rect();
+        apply_super_resolution();
+        stats().sources_created.fetch_add(1);
+        native_log("promote %.80s: full pool ready at %.2fs", path_.c_str(), state_->position);
+        return true;
+    } catch (const std::exception& e) {
+        last_error_ = e.what();
+        return false;
+    }
+}
+
+void Player::suspend() {
+    if (!state_ || state_->suspended) return;
+    auto& s = *state_;
+    s.position = std::max(0.0, position_seconds());
+    if (s.demux_cancel) s.demux_cancel->store(true);
+    s.demux.stop();
+    s.decode.stop();
+    // 扣下保险票据：DemuxWorker 停下后把它已经打开的 Demuxer 交回来，
+    // resume 时直接 seek 回原地续播（回滑 100ms 量级），不必重走网络 open。
+    // 票据随 state_ 一起活到本页真正卸载（Open/Stop/Dispose）。
+    s.parked_demux = s.demux.take_demuxer();
+    s.parked_pos = s.position;
+    s.demux_cancel.reset();
+    // Drop the worker objects themselves so their queues (decoded frames pin
+    // the D3D11VA texture array; demux packets hold bytes) are released.
+    s.demux = DemuxWorker();
+    s.decode = DecodeWorker();
+    if (s.renderer) s.renderer->release_input_views();
+    s.held_frames.clear();
+    s.audio_sink.reset();
+    s.audio_decoder.reset();
+    s.eof = false;
+    s.seek_in_flight = false;
+    s.suspended = true;
+    s.clock_base = s.position;
+    suspended_ = true;
+    paused_ = true;
+    // Hand the released pool's driver commit back to the OS right now; the
+    // swapchain/frozen frame stays (same device).
+    s.renderer->trim_device_memory();
+    native_log("suspend %.80s: pos=%.2f", path_.c_str(), s.position);
+}
+
+bool Player::resume() {
+    if (!state_ || !state_->suspended || path_.empty()) return false;
+    auto& s = *state_;
+    try {
+        if (!d3d11_) d3d11_ = D3d11Context::create();
+        double resume_pos = std::max(0.0, s.position);
+        // 回滑票据：suspend 时扣下的 Demuxer 还开着（AVFormatContext + range
+        // 会话），直接 seek 回原地就能重新解码，省掉网络 open/find_stream_info。
+        // 票据失效（URL 过期、连接被掐）就丢掉它退回冷 open。
+        std::shared_ptr<Demuxer> demux_ptr = std::move(s.parked_demux);
+        bool from_ticket = demux_ptr != nullptr;
+        if (from_ticket) {
+            try {
+                demux_ptr->cancel_handle()->store(false);
+                demux_ptr->seek(resume_pos);
+            } catch (const std::exception& e) {
+                native_log("resume ticket 失效(seek): %.60s · %s", path_.c_str(), e.what());
+                demux_ptr.reset();
+                from_ticket = false;
+            }
+        }
+        if (!demux_ptr) demux_ptr = std::make_shared<Demuxer>(Demuxer::open(path_));
+        Demuxer& demuxer = *demux_ptr;
+        const StreamInfo* v = demuxer.info().video();
+        if (!v) throw std::runtime_error("no video stream");
+        const StreamInfo* a = demuxer.info().audio();
+        AVStream* vstream = nullptr;
+        AVStream* astream = nullptr;
+        for (unsigned i = 0; i < demuxer.context()->nb_streams; ++i) {
+            AVStream* st = demuxer.context()->streams[i];
+            if (!st) continue;
+            if (st->index == v->index) vstream = st;
+            if (a && st->index == a->index) astream = st;
+        }
+        if (!vstream) throw std::runtime_error("no video AVStream");
+        auto video_decoder = D3d11vaDecoder::create(vstream, d3d11_->clone());
+        s.audio_decoder.reset();
+        s.audio_sink.reset();
+        if (astream && !std::getenv("WDY_DIAG_NO_AUDIO")) {
+            try { s.audio_decoder = std::make_unique<AudioDecoder>(AudioDecoder::create(astream)); }
+            catch (...) { s.audio_decoder.reset(); }
+        }
+        if (s.audio_decoder) {
+            try { s.audio_sink = AudioSink::create(48000, 2); s.audio_sink->set_volume(volume_); }
+            catch (...) { s.audio_sink.reset(); }
+        }
+        s.time_base = av_ratio(v->time_base);
+        s.video_width = v->width;
+        s.video_height = v->height;
+        s.duration = v->duration_seconds;
+        if (from_ticket) {
+            // demux 已经 seek 到位：以新 generation 直接起线程（skip_seek），
+            // 解码从关键帧开始，tick 会补跳到 resume_pos。
+            s.generation = 1;
+            s.demux = DemuxWorker::spawn(demux_ptr, config_.max_packet_bytes,
+                                         32 * 1024 * 1024, {}, s.generation);
+            s.demux_cancel = s.demux.cancel_handle();
+            s.decode = DecodeWorker::spawn(std::move(video_decoder),
+                                           std::max((size_t)1, config_.max_video_frames));
+            s.decode.flush(s.generation);
+            s.held_frames.clear();
+            s.eof = false;
+            s.decode_drain_sent = false;
+            s.clock_base = resume_pos;
+            s.wall_start = std::chrono::steady_clock::now();
+            s.position = resume_pos;
+            s.seek_clock_pending = false;
+            s.seek_in_flight = true;
+            s.seek_started = std::chrono::steady_clock::now();
+            s.waiting_for_keyframe = true;
+            s.drop_to = resume_pos;
+        } else {
+            s.demux = DemuxWorker::spawn(demux_ptr, config_.max_packet_bytes,
+                                         32 * 1024 * 1024);
+            s.demux_cancel = s.demux.cancel_handle();
+            s.decode = DecodeWorker::spawn(std::move(video_decoder),
+                                           std::max((size_t)1, config_.max_video_frames));
+            s.generation = 0;
+            s.do_seek(resume_pos);
+            s.position = resume_pos;
+        }
+        s.suspended = false;
+        suspended_ = false;
+        paused_ = true;
+        apply_pending_content_rect();
+        apply_super_resolution();
+        stats().sources_created.fetch_add(1);
+        native_log("resume %.80s: pos=%.2f ticket=%d", path_.c_str(), resume_pos, from_ticket ? 1 : 0);
+        return true;
+    } catch (const std::exception& e) {
+        last_error_ = e.what();
+        return false;
+    }
 }
 
 void Player::render_tick() {
@@ -231,7 +645,7 @@ void Player::render_tick() {
                                      std::chrono::steady_clock::now() - t0).count());
         }
     } tick_guard{this, std::chrono::steady_clock::now()};
-    if (!state_) return;
+    if (!state_ || state_->suspended) return;
     if (pending_seek_) {
         double el = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - pending_seek_at_).count();
@@ -270,11 +684,18 @@ void Player::record_tick_ms(double ms) {
 
 void Player::resize(const PlayerConfig& c) {
     config_ = c;
-    if (state_) { state_->renderer->resize(c.width, c.height); state_->renderer->set_matrix_transform(c.scale_x, c.scale_y); }
+    if (state_ && state_->renderer) {
+        state_->renderer->resize(c.width, c.height);
+        state_->renderer->set_matrix_transform(c.scale_x, c.scale_y);
+    } else if (preload_ && preload_->renderer) {
+        preload_->renderer->resize(c.width, c.height);
+        preload_->renderer->set_matrix_transform(c.scale_x, c.scale_y);
+        preload_->config = c;
+    }
     apply_pending_content_rect();
 }
 void Player::seek(double seconds) {
-    if (!state_) return;
+    if (!state_ || state_->suspended) return;
     pending_seek_ = seconds;
     pending_seek_at_ = paused_ ? std::chrono::steady_clock::now() - std::chrono::seconds(1)
                                : std::chrono::steady_clock::now();
@@ -283,30 +704,62 @@ void Player::seek(double seconds) {
 }
 void Player::set_paused(bool p) {
     paused_ = p;
-    if (state_) { state_->set_paused(p); if (p) state_->position = state_->media_time(); else state_->resume_wall_clock(); }
+    if (state_ && !state_->suspended) {
+        state_->set_paused(p);
+        if (p) state_->position = state_->media_time(); else state_->resume_wall_clock();
+    }
 }
-void Player::set_volume(double v) { volume_ = v; if (state_) state_->set_volume(v); }
-void Player::stop() { state_.reset(); paused_ = false; last_error_.clear(); pending_seek_.reset(); pending_content_rect_.reset(); }
+void Player::set_volume(double v) { volume_ = v; if (state_ && !state_->suspended) state_->set_volume(v); }
+void Player::stop() {
+    state_.reset();
+    preload_.reset();
+    if (d3d11_) d3d11_->trim_device();
+    d3d11_.reset();
+    suspended_ = false;
+    paused_ = false;
+    last_error_.clear();
+    pending_seek_.reset();
+    pending_content_rect_.reset();
+}
 
-int Player::video_width() const { return state_ ? (int)state_->video_width : 0; }
-int Player::video_height() const { return state_ ? (int)state_->video_height : 0; }
+int Player::video_width() const {
+    if (state_) return (int)state_->video_width;
+    if (preload_) return (int)preload_->video_width;
+    return 0;
+}
+int Player::video_height() const {
+    if (state_) return (int)state_->video_height;
+    if (preload_) return (int)preload_->video_height;
+    return 0;
+}
 double Player::position_seconds() const {
+    if (preload_) return preload_->first_pts_seconds;
     if (!state_) return 0.0;
-    if (paused_ || state_->eof) return state_->position;
+    if (paused_ || state_->eof || state_->suspended) return state_->position;
     return std::max(0.0, state_->media_time());
 }
-double Player::duration_seconds() const { return state_ ? state_->duration : 0.0; }
-bool Player::has_frame() const { return state_ && state_->first_frame; }
+double Player::duration_seconds() const {
+    if (state_) return state_->duration;
+    if (preload_) return preload_->duration;
+    return 0.0;
+}
+bool Player::has_frame() const {
+    if (preload_) return preload_->has_frame;
+    return state_ && state_->first_frame;
+}
 int Player::get_content_rect(uint32_t& x, uint32_t& y, uint32_t& w, uint32_t& h) const {
-    if (!state_ || !pending_content_rect_) return 1;
+    if ((!state_ && !preload_) || !pending_content_rect_) return 1;
     x = pending_content_rect_->x; y = pending_content_rect_->y;
     w = pending_content_rect_->width; h = pending_content_rect_->height;
     return 0;
 }
 void* Player::swap_chain_raw() const {
-    if (!state_) return nullptr;
+    IDXGISwapChain1* sc = nullptr;
+    if (state_ && state_->renderer) sc = state_->renderer->swap_chain();
+    else if (preload_ && preload_->renderer) sc = preload_->renderer->swap_chain();
+    if (!sc) return nullptr;
     IUnknown* unk = nullptr;
-    if (FAILED(state_->renderer->swap_chain()->QueryInterface(IID_PPV_ARGS(&unk)))) return nullptr;
+    if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&unk)))) return nullptr;
     return unk; // AddRef'd; caller releases via Release
 }
 void Player::set_content_rect(const ContentRect* rect) {
@@ -370,14 +823,26 @@ void Player::set_b2lite_counts(uint32_t sw, uint32_t sh, const uint64_t* rows, s
         apply_b2lite(sw, sh, acc, luma, lw, lh, lstride);
     } catch (const std::exception& e) { last_error_ = e.what(); }
 }
-void Player::cancel() { if (state_) state_->demux_cancel->store(true); }
+void Player::cancel() {
+    cancel_flag_.store(true);
+    if (state_ && state_->demux_cancel) state_->demux_cancel->store(true);
+    if (preload_ && preload_->demuxer) preload_->demuxer->cancel();
+}
 void Player::apply_pending_content_rect() {
-    if (!state_) return;
+    D3d11Renderer* renderer = nullptr;
+    if (state_ && state_->renderer) renderer = state_->renderer.get();
+    else if (preload_ && preload_->renderer) renderer = preload_->renderer.get();
+    if (!renderer) return;
     if (pending_content_rect_) {
         auto r = *pending_content_rect_;
-        state_->renderer->set_source_rect((int)r.x, (int)r.y, (int)r.width, (int)r.height);
-    } else state_->renderer->set_source_rect(0, 0, 0, 0);
+        renderer->set_source_rect((int)r.x, (int)r.y, (int)r.width, (int)r.height);
+    } else renderer->set_source_rect(0, 0, 0, 0);
 }
-void Player::apply_super_resolution() { if (state_) state_->renderer->set_super_resolution(sr_mode_, sr_scale_); }
+void Player::apply_super_resolution() {
+    D3d11Renderer* renderer = nullptr;
+    if (state_ && state_->renderer) renderer = state_->renderer.get();
+    else if (preload_ && preload_->renderer) renderer = preload_->renderer.get();
+    if (renderer) renderer->set_super_resolution(sr_mode_, sr_scale_);
+}
 
 } // namespace wdy

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace wdy {
@@ -152,7 +153,7 @@ int RangeReader::read_into(uint8_t* buf, int size) {
     size_t want = std::min((size_t)size, (size_t)(block_len - offset));
     if (want == 0) return 0;
 
-    std::vector<uint8_t> bytes;
+    std::vector<uint8_t>& bytes = scratch_;
     if (store_ && store_->get(key_, block, bytes) && bytes.size() >= offset + want) {
         std::memcpy(buf, bytes.data() + offset, want);
         pos_ += want;
@@ -177,6 +178,7 @@ int RangeReader::read_into(uint8_t* buf, int size) {
 AVIOContext* create_range_avio(const std::string& url, AVIOContext* network,
                                const FfmpegApi& api, RangeReader*& out_reader) {
     out_reader = nullptr;
+    if (std::getenv("WDY_DIAG_NO_RANGE")) return nullptr;
     BlockStore* store = BlockStore::shared();
     if (!store) return nullptr;
     CacheKey key;
@@ -206,7 +208,15 @@ AVIOContext* create_range_avio(const std::string& url, AVIOContext* network,
 
 void destroy_range_avio(AVIOContext*& ctx, RangeReader*& reader, const FfmpegApi& api) {
     if (ctx) {
-        // avio_context_free also releases the buffer handed to alloc_context.
+        // avio_context_free only frees the AVIOContext struct. The internal
+        // buffer is caller-owned, and FFmpeg's probe path reallocs it larger
+        // (up to ~1MB) while opening; read the CURRENT pointer from the
+        // context and free that (the pre-realloc pointer is already gone).
+        uint8_t** buffer_slot = avio_buffer_slot(ctx);
+        if (buffer_slot && *buffer_slot) {
+            api.av_free(*buffer_slot);
+            *buffer_slot = nullptr;
+        }
         api.avio_context_free(&ctx);
         ctx = nullptr;
     }

@@ -1,10 +1,13 @@
 // Shared D3D11 device (C++ port of rust context.rs). Keep comments ASCII.
 #include "decode/d3d11_context.h"
 #include "env_util.h"
+#include "native_stats.h"
 
 #include <windows.h>
 #include <cstdlib>
 #include <cstdio>
+#include <mutex>
+#include <string>
 
 namespace wdy {
 
@@ -32,15 +35,39 @@ std::unique_ptr<D3d11Context> D3d11Context::create(std::string adapter_spec) {
     if (adapter_spec.empty()) {
         adapter_spec = env_utf8("WDY_DECODE_ADAPTER");
     }
-    auto trim = [](std::string s) -> std::string {
+    auto trim_str = [](std::string s) -> std::string {
         size_t a = s.find_first_not_of(" \t\r\n");
         if (a == std::string::npos) return {};
         size_t b = s.find_last_not_of(" \t\r\n");
         return s.substr(a, b - a + 1);
     };
-    adapter_spec = trim(adapter_spec);
+    adapter_spec = trim_str(adapter_spec);
     if (adapter_spec.empty() || adapter_spec == "Auto" || adapter_spec == "auto") adapter_spec.clear();
 
+    // One process-wide device (DeviceHub): decode, renderers and the standby
+    // preload all share the same ID3D11Device/context/gate. Freed pools are
+    // reclaimed with IDXGIDevice3::Trim (see trim_device), so a shared device
+    // does not accumulate stale pool commits. WDY_SHARED_DEVICE=0 opts out.
+    const char* shared_env = std::getenv("WDY_SHARED_DEVICE");
+    bool use_shared = !(shared_env && std::string(shared_env) == "0");
+    if (use_shared) {
+        static std::mutex shared_mu;
+        static D3d11Context* shared_owner = nullptr; // intentional leak (device lives for process)
+        static std::string shared_key;
+        std::lock_guard<std::mutex> lk(shared_mu);
+        std::string key = adapter_spec.empty() ? std::string("auto") : adapter_spec;
+        if (!shared_owner || shared_key != key) {
+            // A new adapter spec replaces the owner; the old one stays leaked
+            // (only a diagnostic override switches adapters mid-process).
+            shared_owner = build_device(key == "auto" ? std::string() : key).release();
+            shared_key = key;
+        }
+        return shared_owner->clone();
+    }
+    return build_device(adapter_spec);
+}
+
+std::unique_ptr<D3d11Context> D3d11Context::build_device(const std::string& adapter_spec) {
     ComPtr<IDXGIAdapter> adapter;
     if (!adapter_spec.empty()) {
         size_t colon = adapter_spec.find(':');
@@ -66,7 +93,32 @@ std::unique_ptr<D3d11Context> D3d11Context::create(std::string adapter_spec) {
     ComPtr<ID3D11Multithread> mt;
     if (SUCCEEDED(ctx->device_.As(&mt))) mt->SetMultithreadProtected(TRUE);
     ctx->gate_ = std::make_shared<std::mutex>();
+    ctx->owns_device_ = true;
+    bump_counter(stats().devices, stats().devices_peak, 1);
+    stats().devices_created.fetch_add(1);
     return ctx;
+}
+
+void D3d11Context::trim_device() {
+    if (!context_) return;
+    std::lock_guard<std::mutex> lk(*gate_);
+    context_->Flush();
+    if (!device_) return;
+    IDXGIDevice* dg = nullptr;
+    if (SUCCEEDED(device_->QueryInterface(IID_PPV_ARGS(&dg))) && dg) {
+        IDXGIDevice3* dg3 = nullptr;
+        if (SUCCEEDED(dg->QueryInterface(IID_PPV_ARGS(&dg3))) && dg3) {
+            dg3->Trim();
+            dg3->Release();
+        }
+        dg->Release();
+    }
+}
+
+D3d11Context::~D3d11Context() {
+    if (owns_device_) {
+        bump_counter(stats().devices, stats().devices_peak, -1);
+    }
 }
 
 std::unique_ptr<D3d11Context> D3d11Context::clone() const {

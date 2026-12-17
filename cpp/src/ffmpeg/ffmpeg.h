@@ -96,6 +96,7 @@ struct FfmpegApi {
     AVPacket* (*av_packet_alloc)();
     void (*av_packet_free)(AVPacket**);
     void (*av_packet_unref)(AVPacket*);
+    AVPacket* (*av_packet_clone)(const AVPacket*);
 };
 
 // Owns the four loaded DLLs and the resolved function table. Process-wide

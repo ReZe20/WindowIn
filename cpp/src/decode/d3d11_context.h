@@ -39,19 +39,27 @@ public:
     std::shared_ptr<std::mutex> gate() const { return gate_; }
     std::unique_lock<std::mutex> lock_device() { return std::unique_lock<std::mutex>(*gate_); }
 
+    ~D3d11Context();
     D3d11Context(const D3d11Context&) = delete;
     D3d11Context& operator=(const D3d11Context&) = delete;
     // Returns a handle referring to the SAME device/context and gate (COM
     // AddRef + shared mutex), so renderer and decoder share one D3D11 device.
     std::unique_ptr<D3d11Context> clone() const;
 
+    // Flush + IDXGIDevice3::Trim: hand freed driver allocations (released
+    // decoder pools / renderer resources) back to the OS. Without Trim the
+    // NVIDIA driver keeps freed allocations committed while the device lives.
+    void trim_device();
+
 private:
     D3d11Context() = default;
+    static std::unique_ptr<D3d11Context> build_device(const std::string& adapter_spec);
     static ComPtr<IDXGIAdapter> find_adapter(uint32_t vendor, uint32_t device);
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
     std::shared_ptr<std::mutex> gate_;
+    bool owns_device_ = false;
 };
 
 } // namespace wdy

@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace wdy {
 
@@ -82,6 +83,9 @@ struct DemuxCommand {
     enum Kind { Seek, Stop } kind;
     double seconds = 0.0;
     uint64_t generation = 0;
+    // skip_seek: the owner already seeked the demuxer (resume from a parked
+    // ticket); the worker only adopts the new generation and reopens the queue.
+    bool skip_seek = false;
 };
 
 // Unbounded command channel (shared between worker thread and owner).
@@ -95,9 +99,12 @@ struct CommandChannel {
 // Owns the demux thread and its bounded packet queue.
 class DemuxWorker {
 public:
-    // demuxer is moved into the worker thread.
+    // demuxer is moved into the worker thread. `prefix` items (already-read
+    // packets from a standby preload spool) are queued first, in order, before
+    // the worker starts reading the demuxer at its current position.
     DemuxWorker() = default; // empty worker (until spawn)
-    static DemuxWorker spawn(Demuxer demuxer, size_t max_packet_bytes, size_t max_queue_bytes);
+    static DemuxWorker spawn(std::shared_ptr<Demuxer> demuxer, size_t max_packet_bytes, size_t max_queue_bytes,
+                             std::vector<PacketItem> prefix = {}, uint64_t initial_generation = 0);
     ~DemuxWorker();
     DemuxWorker(DemuxWorker&&) noexcept;
     DemuxWorker& operator=(DemuxWorker&&) noexcept;
@@ -115,10 +122,14 @@ public:
     // Seeks: clear+reopen immediately so the render loop doesn't latch EOF on
     // an empty queue before the demux thread applies the seek.
     void seek(double seconds, uint64_t generation);
+    // Take the demuxer back after stop() (parked resume ticket). The worker
+    // thread must already be joined; the caller owns the returned handle.
+    std::shared_ptr<Demuxer> take_demuxer() { return std::move(demux_); }
     std::string error() const;
     void stop();
 
 private:
+    std::shared_ptr<Demuxer> demux_;
     std::shared_ptr<PacketQueue> queue_;
     std::shared_ptr<std::atomic<bool>> cancel_;
     std::shared_ptr<CommandChannel> commands_;

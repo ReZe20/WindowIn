@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -36,6 +37,25 @@ public:
 
     // Open with physical output size; builds composition swapchain + pipeline.
     bool open(const std::string& path, const PlayerConfig& config, double volume);
+
+    // Standby preload: opens demux, decodes the first frame with a tiny
+    // (6-surface) D3D11VA pool and presents it into the swapchain, then drops
+    // the mini decoder and keeps only the open Demuxer, a bounded packet spool
+    // (the packets read before the first frame) and the renderer surface.
+    // promote() turns that ticket into a full playback pipeline without
+    // reopening the network URL.
+    bool open_preload(const std::string& path, const PlayerConfig& config, double volume);
+    bool promote(double volume);
+    bool can_promote() const;
+    bool is_preloaded() const { return preload_ != nullptr; }
+
+    // Standby suspension: stop demux/decode/audio threads and release the
+    // decoder pool + held frames while keeping the renderer/swapchain showing
+    // the last presented frame. resume() reopens the same path at the saved
+    // position on the kept surface.
+    void suspend();
+    bool resume();
+    bool is_suspended() const { return suspended_; }
 
     // One composition tick: pump packets, decode, present when due.
     void render_tick();
@@ -72,7 +92,13 @@ public:
 
 private:
     struct State;
+    struct PreloadState;
     std::unique_ptr<State> state_;
+    std::unique_ptr<PreloadState> preload_;
+    std::unique_ptr<D3d11Context> d3d11_;
+    std::string path_;
+    bool suspended_ = false;
+    std::atomic<bool> cancel_flag_{false};
     PlayerConfig config_;
     bool paused_ = false;
     double volume_ = 100.0;

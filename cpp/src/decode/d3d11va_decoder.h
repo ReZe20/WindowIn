@@ -45,7 +45,10 @@ private:
 // textures live on the same device as the renderer/swap chain).
 class D3d11vaDecoder {
 public:
-    static D3d11vaDecoder create(AVStream* stream, std::unique_ptr<D3d11Context> ctx);
+    // pool_override > 0 forces a fixed D3D11VA surface pool (standby preload
+    // uses a tiny pool: it only decodes the first frame, then releases it).
+    static D3d11vaDecoder create(AVStream* stream, std::unique_ptr<D3d11Context> ctx,
+                                 int pool_override = 0);
 
     ~D3d11vaDecoder();
     D3d11vaDecoder(D3d11vaDecoder&&) noexcept;
@@ -70,6 +73,8 @@ private:
     AVBufferRef* hw_device_ = nullptr;
     AVCodecContext* codec_context_ = nullptr;
     int coded_width_ = 0, coded_height_ = 0;
+    long long surface_bytes_ = 0;
+    bool counted_ = false;
 
     void release();
 };

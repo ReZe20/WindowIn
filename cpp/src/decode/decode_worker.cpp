@@ -1,5 +1,6 @@
 // Dedicated decode thread + bounded frame queue. Keep comments ASCII.
 #include "decode/decode_worker.h"
+#include "native_stats.h"
 
 #include <cstdio>
 
@@ -96,6 +97,7 @@ static void run_decode(D3d11vaDecoder decoder,
                        std::shared_ptr<std::mutex> error_mu,
                        std::shared_ptr<std::string> err,
                        std::shared_ptr<std::atomic<bool>> stopped) {
+    CounterToken thread_token(&stats().decode_threads);
     uint64_t generation = 0;
     int consecutive_failures = 0;
     for (;;) {
@@ -221,6 +223,9 @@ void DecodeWorker::stop() {
     }
     commands_->cv.notify_all();
     if (thread_.joinable()) thread_.join();
+    // Drop decoded frames still queued: each AVFrame pins a slice of the
+    // D3D11VA texture array, which keeps the whole decoder pool alive.
+    if (frames_) frames_->clear();
 }
 
 } // namespace wdy

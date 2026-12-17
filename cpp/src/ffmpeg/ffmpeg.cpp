@@ -269,6 +269,7 @@ void Ffmpeg::load() {
     BIND(av_packet_alloc, avcodec, "av_packet_alloc");
     BIND(av_packet_free, avcodec, "av_packet_free");
     BIND(av_packet_unref, avcodec, "av_packet_unref");
+    BIND(av_packet_clone, avcodec, "av_packet_clone");
 #undef BIND
 
     // ABI guard: reject a system FFmpeg 9 sneaking in via WDY_FFMPEG_DIR.

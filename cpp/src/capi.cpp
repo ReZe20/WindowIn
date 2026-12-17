@@ -3,6 +3,7 @@
 // backing every export. All 28 exports are extern "C" with try/catch boundary.
 #include "player.h"
 #include "cache/block_store.h"
+#include "native_stats.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -33,6 +34,20 @@ WDY_EXPORT void wdy_player_destroy(void* handle) {
     try { delete static_cast<WdyPlayer*>(handle); } catch (...) {}
 }
 
+// Diagnostics: process-wide live native object counters (one compact line).
+// Returns the byte count needed (excluding NUL); copies when buffer fits.
+WDY_EXPORT int wdy_player_stats(char* buffer, int capacity) {
+    try {
+        std::string line = wdy::stats_line();
+        int need = (int)line.size();
+        if (buffer && capacity > need) {
+            std::memcpy(buffer, line.data(), (size_t)need);
+            buffer[need] = '\0';
+        }
+        return need;
+    } catch (...) { return -1; }
+}
+
 WDY_EXPORT int wdy_player_open(void* handle, const char* path,
                                uint32_t width, uint32_t height, float scale_x, float scale_y) {
     if (!handle || !path) return -2;
@@ -42,6 +57,38 @@ WDY_EXPORT int wdy_player_open(void* handle, const char* path,
         auto* p = static_cast<WdyPlayer*>(handle);
         return p->player.open(path, cfg, p->player.is_paused() ? 100.0 : 100.0) ? 0 : -1;
     } catch (...) { return -1; }
+}
+WDY_EXPORT int wdy_player_open_preload(void* handle, const char* path,
+                                       uint32_t width, uint32_t height, float scale_x, float scale_y) {
+    if (!handle || !path) return -2;
+    try {
+        wdy::PlayerConfig cfg;
+        cfg.width = width; cfg.height = height; cfg.scale_x = scale_x; cfg.scale_y = scale_y;
+        auto* p = static_cast<WdyPlayer*>(handle);
+        return p->player.open_preload(path, cfg, 0.0) ? 0 : -1;
+    } catch (...) { return -1; }
+}
+WDY_EXPORT int wdy_player_promote(void* handle, double volume) {
+    if (!handle) return -2;
+    try {
+        return static_cast<WdyPlayer*>(handle)->player.promote(volume) ? 0 : -1;
+    } catch (...) { return -1; }
+}
+WDY_EXPORT int wdy_player_can_promote(void* handle) {
+    if (!handle) return 0;
+    try { return static_cast<WdyPlayer*>(handle)->player.can_promote() ? 1 : 0; } catch (...) { return 0; }
+}
+WDY_EXPORT void wdy_player_suspend(void* handle) {
+    if (!handle) return;
+    try { static_cast<WdyPlayer*>(handle)->player.suspend(); } catch (...) {}
+}
+WDY_EXPORT int wdy_player_resume(void* handle) {
+    if (!handle) return -1;
+    try { return static_cast<WdyPlayer*>(handle)->player.resume() ? 0 : -1; } catch (...) { return -1; }
+}
+WDY_EXPORT int wdy_player_is_suspended(void* handle) {
+    if (!handle) return 0;
+    try { return static_cast<WdyPlayer*>(handle)->player.is_suspended() ? 1 : 0; } catch (...) { return 0; }
 }
 WDY_EXPORT int wdy_player_video_width(void* handle) {
     if (!handle) return 0;

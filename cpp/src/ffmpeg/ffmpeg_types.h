@@ -253,6 +253,16 @@ inline int64_t frame_pts(const AVFrame* f) {
     return *reinterpret_cast<const int64_t*>(
         reinterpret_cast<const uint8_t*>(f) + AVFRAME_OFFSET_PTS);
 }
+// AVIOContext is opaque in this shim. FFmpeg's layout starts with
+// `const AVClass *av_class; unsigned char *buffer;` so the caller-owned
+// internal buffer lives at offset sizeof(void*). Needed because
+// avio_context_free() does not release that buffer (FFmpeg 8.1 verified:
+// leaving it leaks the probe-grown buffer, up to ~1MB, per open).
+inline uint8_t** avio_buffer_slot(AVIOContext* c) {
+    static_assert(sizeof(void*) == 8, "AVIOContext prefix assumes x64");
+    return reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(c) + sizeof(void*));
+}
+
 inline AVBufferRef** codec_hw_frames_ctx_slot(AVCodecContext* c) {
     return reinterpret_cast<AVBufferRef**>(
         reinterpret_cast<uint8_t*>(c) + AVCODECCONTEXT_OFFSET_HW_FRAMES_CTX);

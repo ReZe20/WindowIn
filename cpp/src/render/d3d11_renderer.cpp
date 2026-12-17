@@ -130,6 +130,7 @@ D3d11Renderer D3d11Renderer::create_with_swap_chain(D3d11Context& d3d11,
     // NOTE: do NOT set alpha-fill BACKGROUND with zero alpha (780M magenta bug).
     r.output_view_ = create_output_view(r.video_device_.Get(), r.enumerator_.Get(), r.back_buffer_.Get());
 
+    r.renderer_token_ = CounterToken(&stats().renderers);
     r.adapter_vendor_ = vendor_of_device(r.device_.Get());
     const char* path = std::getenv("WDY_RENDER_PATH");
     r.want_shader_ = !(path && std::string(path) == "vp");
@@ -213,6 +214,35 @@ void D3d11Renderer::set_dest_rect(int x, int y, int w, int h) {
     std::lock_guard<std::mutex> lk(*gate_);
     RECT r{x, y, x + w, y + h};
     set_dest_rect_inner(w > 0 && h > 0 ? &r : nullptr);
+}
+
+void D3d11Renderer::release_input_views() {
+    std::lock_guard<std::mutex> lk(*gate_);
+    // Unbind first: the immediate context keeps references to the SRVs
+    // currently bound in PS slots, and that pins the decoder's texture array
+    // (the whole D3D11VA pool stays committed until device teardown).
+    if (context_) {
+        ID3D11ShaderResourceView* null_srvs[2] = { nullptr, nullptr };
+        context_->PSSetShaderResources(0, 2, null_srvs);
+    }
+    input_views_.clear();
+    shader_views_.clear();
+    vsr_input_views_.clear();
+}
+
+void D3d11Renderer::trim_device_memory() {
+    std::lock_guard<std::mutex> lk(*gate_);
+    if (context_) context_->Flush();
+    if (!device_) return;
+    IDXGIDevice* dg = nullptr;
+    if (SUCCEEDED(device_->QueryInterface(IID_PPV_ARGS(&dg))) && dg) {
+        IDXGIDevice3* dg3 = nullptr;
+        if (SUCCEEDED(dg->QueryInterface(IID_PPV_ARGS(&dg3))) && dg3) {
+            dg3->Trim();
+            dg3->Release();
+        }
+        dg->Release();
+    }
 }
 
 void D3d11Renderer::resize(uint32_t w, uint32_t h) {

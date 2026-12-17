@@ -1,12 +1,28 @@
 // D3D11VA decoder implementation. Keep comments ASCII.
 #include "decode/d3d11va_decoder.h"
+#include "native_stats.h"
 
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <unordered_map>
 
 namespace wdy {
 namespace {
+
+// Per-AVCodecContext surface-pool overrides (standby preload mini pool).
+// Keyed by raw pointer so the hook can read it from any thread; entries are
+// removed when the decoder releases or fails to open.
+std::mutex g_pool_override_mu;
+std::unordered_map<AVCodecContext*, int> g_pool_override;
+
+int pool_override_for(AVCodecContext* avctx) {
+    std::lock_guard<std::mutex> lk(g_pool_override_mu);
+    auto it = g_pool_override.find(avctx);
+    return it == g_pool_override.end() ? 0 : it->second;
+}
 
 // RAII guards for construction (disarmed on success).
 struct CodecCtxGuard {
@@ -48,6 +64,14 @@ extern "C" int wdy_get_format(AVCodecContext* avctx, const int* formats) {
             return choice;
         }
         hwctx->bind_flags = 0x200 | 0x8; // D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE
+        int forced_pool = pool_override_for(avctx);
+        if (forced_pool <= 0) {
+            // 诊断：WDY_DIAG_POOL_SIZE 覆盖池面数（验证「小池解首帧」可行性用）。
+            if (const char* pool_env = std::getenv("WDY_DIAG_POOL_SIZE")) {
+                forced_pool = std::atoi(pool_env);
+            }
+        }
+        if (forced_pool > 0) fctx->initial_pool_size = forced_pool;
         code = api.av_hwframe_ctx_init(frames);
         if (code < 0) {
             std::fprintf(stderr, "D3D11VA frames pool: av_hwframe_ctx_init failed (%d: %s)\n",
@@ -100,7 +124,8 @@ DecodedFrame::Texture DecodedFrame::d3d11_texture() const {
     return {reinterpret_cast<void*>(frame_->data[0]), (size_t)frame_->data[1]};
 }
 
-D3d11vaDecoder D3d11vaDecoder::create(AVStream* stream, std::unique_ptr<D3d11Context> ctx) {
+D3d11vaDecoder D3d11vaDecoder::create(AVStream* stream, std::unique_ptr<D3d11Context> ctx,
+                                      int pool_override) {
     if (!stream) throw DecoderError("null AVStream");
     AVCodecParameters* cp = stream->codecpar;
     if (!cp) throw DecoderError("stream has no AVCodecParameters");
@@ -119,11 +144,13 @@ D3d11vaDecoder D3d11vaDecoder::create(AVStream* stream, std::unique_ptr<D3d11Con
     int code = api.avcodec_parameters_to_context(raw, cp);
     if (code < 0) throw DecoderError(std::string("parameters_to_context: ") + ff.error_string(code));
 
-    // Scale decoder surface pool with coded long side (avoids ENOMEM freezes
-    // on 1440p/4K HEVC when the queue/presenter hold several frames).
+    // Scale decoder surface pool with coded long side. 4K (>=3000) measured
+    // with extra=8 (24 surfaces = 298MB): 8s HEVC 4K playback + suspend/resume
+    // clean, no get_buffer failures; 20 surfaces already starves HEVC. That
+    // trims ~96MB off the 4K full pool vs the old 16.
     int coded_long = cp->width > cp->height ? cp->width : cp->height;
     if (coded_long < 0) coded_long = 0;
-    int64_t extra = coded_long >= 3000 ? 16 : (coded_long >= 1900 ? 12 : 8);
+    int64_t extra = coded_long >= 3000 ? 8 : (coded_long >= 1900 ? 12 : 8);
     code = api.av_opt_set_int(raw, "extra_hw_frames", extra, 0);
     if (code < 0) throw DecoderError(std::string("extra_hw_frames: ") + ff.error_string(code));
 
@@ -145,9 +172,16 @@ D3d11vaDecoder D3d11vaDecoder::create(AVStream* stream, std::unique_ptr<D3d11Con
     if (!dev_ref) throw DecoderError("av_buffer_ref(hw) returned null");
     codec_set_hw_device_ctx(raw, dev_ref); // codec owns dev_ref after this
     codec_set_get_format(raw, wdy_get_format);
+    if (pool_override > 0) {
+        std::lock_guard<std::mutex> lk(g_pool_override_mu);
+        g_pool_override[raw] = pool_override;
+    }
 
     code = api.avcodec_open2(raw, decoder, nullptr);
-    if (code < 0) throw DecoderError(std::string("avcodec_open2: ") + ff.error_string(code));
+    if (code < 0) {
+        { std::lock_guard<std::mutex> lk(g_pool_override_mu); g_pool_override.erase(raw); }
+        throw DecoderError(std::string("avcodec_open2: ") + ff.error_string(code));
+    }
 
     D3d11vaDecoder out;
     out.ffmpeg_ = &ff;
@@ -156,6 +190,37 @@ D3d11vaDecoder D3d11vaDecoder::create(AVStream* stream, std::unique_ptr<D3d11Con
     out.hw_device_ = hw; hw_guard.p = nullptr;          // base ref kept alive
     out.coded_width_ = cp->width;
     out.coded_height_ = cp->height;
+    out.counted_ = true;
+    bump_counter(stats().decoders, stats().decoders_peak, 1);
+    stats().decoders_created.fetch_add(1);
+    // Estimate the decoder's D3D11VA surface pool footprint (NV12 1.5 B/px, 10-bit 2 B/px).
+    AVBufferRef** frames_slot = codec_hw_frames_ctx_slot(raw);
+    AVBufferRef* frames_ref = frames_slot ? *frames_slot : nullptr;
+    if (frames_ref) {
+        if (auto* fctx = reinterpret_cast<AVHWFramesContext*>(frames_ref->data)) {
+            const char* sw_name = api.av_get_pix_fmt_name(fctx->sw_format);
+            std::string name = sw_name ? sw_name : "";
+            bool ten_bit = name.find("p010") != std::string::npos ||
+                           name.find("p016") != std::string::npos ||
+                           name.find("10le") != std::string::npos ||
+                           name.find("10be") != std::string::npos;
+            double bpp = ten_bit ? 2.0 : 1.5;
+            long long pool = fctx->initial_pool_size > 0 ? fctx->initial_pool_size : 0;
+            long long bytes = (long long)((double)fctx->width * fctx->height * bpp * (double)pool);
+            out.surface_bytes_ = bytes;
+            stats().surface_bytes.fetch_add(bytes);
+        }
+    }
+    if (out.surface_bytes_ == 0) {
+        // The D3D11VA pool is created lazily on the first packet (get_format
+        // runs inside decode), so at create time hw_frames_ctx is still empty.
+        // Estimate the pool footprint for the stats line instead.
+        int surfaces = pool_override > 0 ? pool_override : (int)(extra + 20);
+        if (surfaces < 1) surfaces = 1;
+        long long bytes = (long long)cp->width * cp->height * 3 / 2 * surfaces;
+        out.surface_bytes_ = bytes;
+        stats().surface_bytes.fetch_add(bytes);
+    }
     return out;
 }
 
@@ -191,6 +256,16 @@ void D3d11vaDecoder::flush_buffers() {
     ffmpeg_->api().avcodec_flush_buffers(codec_context_);
 }
 void D3d11vaDecoder::release() {
+    if (codec_context_) {
+        std::lock_guard<std::mutex> lk(g_pool_override_mu);
+        g_pool_override.erase(codec_context_);
+    }
+    if (counted_) {
+        bump_counter(stats().decoders, stats().decoders_peak, -1);
+        stats().surface_bytes.fetch_sub(surface_bytes_);
+        counted_ = false;
+        surface_bytes_ = 0;
+    }
     if (codec_context_) { ffmpeg_->api().avcodec_free_context(&codec_context_); }
     if (hw_device_) { ffmpeg_->api().av_buffer_unref(&hw_device_); }
     codec_context_ = nullptr; hw_device_ = nullptr; ffmpeg_ = nullptr;
@@ -198,8 +273,10 @@ void D3d11vaDecoder::release() {
 D3d11vaDecoder::~D3d11vaDecoder() { release(); }
 D3d11vaDecoder::D3d11vaDecoder(D3d11vaDecoder&& o) noexcept
     : ffmpeg_(o.ffmpeg_), d3d11_(std::move(o.d3d11_)), hw_device_(o.hw_device_),
-      codec_context_(o.codec_context_), coded_width_(o.coded_width_), coded_height_(o.coded_height_) {
+      codec_context_(o.codec_context_), coded_width_(o.coded_width_), coded_height_(o.coded_height_),
+      surface_bytes_(o.surface_bytes_), counted_(o.counted_) {
     o.hw_device_ = nullptr; o.codec_context_ = nullptr; o.ffmpeg_ = nullptr;
+    o.surface_bytes_ = 0; o.counted_ = false;
 }
 D3d11vaDecoder& D3d11vaDecoder::operator=(D3d11vaDecoder&& o) noexcept {
     if (this == &o) return *this;
@@ -207,7 +284,9 @@ D3d11vaDecoder& D3d11vaDecoder::operator=(D3d11vaDecoder&& o) noexcept {
     ffmpeg_ = o.ffmpeg_; d3d11_ = std::move(o.d3d11_);
     hw_device_ = o.hw_device_; codec_context_ = o.codec_context_;
     coded_width_ = o.coded_width_; coded_height_ = o.coded_height_;
+    surface_bytes_ = o.surface_bytes_; counted_ = o.counted_;
     o.hw_device_ = nullptr; o.codec_context_ = nullptr; o.ffmpeg_ = nullptr;
+    o.surface_bytes_ = 0; o.counted_ = false;
     return *this;
 }
 

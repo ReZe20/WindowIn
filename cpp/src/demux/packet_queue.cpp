@@ -1,5 +1,6 @@
 // Bounded packet queue + demux thread. Keep comments ASCII.
 #include "demux/packet_queue.h"
+#include "native_stats.h"
 
 #include <chrono>
 
@@ -99,7 +100,7 @@ size_t PacketQueue::len() const {
 bool PacketQueue::is_empty() const { return len() == 0; }
 
 // ---- DemuxWorker ----
-static void run_demux(Demuxer demuxer,
+static void run_demux(std::shared_ptr<Demuxer> demuxer,
                       std::shared_ptr<PacketQueue> queue,
                       std::shared_ptr<std::atomic<bool>> cancel,
                       std::shared_ptr<CommandChannel> commands,
@@ -107,6 +108,7 @@ static void run_demux(Demuxer demuxer,
                       std::shared_ptr<std::string> error,
                       std::shared_ptr<std::atomic<uint64_t>> generation,
                       size_t max_packet_bytes) {
+    CounterToken thread_token(&stats().demux_threads);
     auto set_error = [&](const std::string& msg) {
         std::lock_guard<std::mutex> lk(*error_mu);
         *error = msg;
@@ -127,8 +129,10 @@ static void run_demux(Demuxer demuxer,
         }
         if (have_cmd) {
             if (cmd.kind == DemuxCommand::Stop) break;
-            try { demuxer.seek(cmd.seconds); }
-            catch (const std::exception& e) { set_error(e.what()); queue->close(); break; }
+            if (!cmd.skip_seek) {
+                try { demuxer->seek(cmd.seconds); }
+                catch (const std::exception& e) { set_error(e.what()); queue->close(); break; }
+            }
             generation->store(cmd.generation);
             queue->clear();
             queue->reopen();
@@ -140,7 +144,7 @@ static void run_demux(Demuxer demuxer,
         AVPacket* pkt = ffmpeg->api().av_packet_alloc();
         if (!pkt) { set_error("av_packet_alloc returned null"); queue->close(); break; }
         PacketRead r;
-        try { r = demuxer.read_packet(pkt); }
+        try { r = demuxer->read_packet(pkt); }
         catch (const std::exception& e) {
             ffmpeg->api().av_packet_free(&pkt);
             set_error(e.what()); queue->close(); break;
@@ -163,25 +167,32 @@ static void run_demux(Demuxer demuxer,
     queue->close();
 }
 
-DemuxWorker DemuxWorker::spawn(Demuxer demuxer, size_t max_packet_bytes, size_t max_queue_bytes) {
+DemuxWorker DemuxWorker::spawn(std::shared_ptr<Demuxer> demuxer, size_t max_packet_bytes, size_t max_queue_bytes,
+                               std::vector<PacketItem> prefix, uint64_t initial_generation) {
     DemuxWorker w;
     w.queue_ = std::make_shared<PacketQueue>(max_queue_bytes);
-    w.cancel_ = demuxer.cancel_handle();
-    auto generation = std::make_shared<std::atomic<uint64_t>>(0);
+    for (auto& item : prefix) {
+        if (!w.queue_->push(std::move(item))) break;
+    }
+    w.cancel_ = demuxer->cancel_handle();
+    auto generation = std::make_shared<std::atomic<uint64_t>>(initial_generation);
     w.error_mu_ = std::make_shared<std::mutex>();
     w.error_ = std::make_shared<std::string>();
     w.commands_ = std::make_shared<CommandChannel>();
-    w.thread_ = std::thread(run_demux, std::move(demuxer), w.queue_, w.cancel_, w.commands_,
+    w.demux_ = std::move(demuxer);
+    std::shared_ptr<Demuxer> thread_demux = w.demux_;
+    w.thread_ = std::thread(run_demux, std::move(thread_demux), w.queue_, w.cancel_, w.commands_,
                             w.error_mu_, w.error_, generation, max_packet_bytes);
     return w;
 }
 DemuxWorker::~DemuxWorker() { stop(); }
 DemuxWorker::DemuxWorker(DemuxWorker&& o) noexcept
-    : queue_(std::move(o.queue_)), cancel_(std::move(o.cancel_)), commands_(std::move(o.commands_)),
+    : demux_(std::move(o.demux_)), queue_(std::move(o.queue_)), cancel_(std::move(o.cancel_)), commands_(std::move(o.commands_)),
       error_mu_(std::move(o.error_mu_)), error_(std::move(o.error_)), thread_(std::move(o.thread_)) {}
 DemuxWorker& DemuxWorker::operator=(DemuxWorker&& o) noexcept {
     if (this != &o) {
         stop();
+        demux_ = std::move(o.demux_);
         queue_ = std::move(o.queue_); cancel_ = std::move(o.cancel_); commands_ = std::move(o.commands_);
         error_mu_ = std::move(o.error_mu_); error_ = std::move(o.error_); thread_ = std::move(o.thread_);
     }

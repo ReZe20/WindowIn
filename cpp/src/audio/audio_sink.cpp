@@ -1,5 +1,6 @@
 // WASAPI shared-mode audio sink implementation. Keep comments ASCII.
 #include "audio/audio_sink.h"
+#include "native_stats.h"
 
 #include <windows.h>
 #include <mmdeviceapi.h>
@@ -69,6 +70,7 @@ std::unique_ptr<AudioSink> AudioSink::create(uint32_t rate, uint32_t channels) {
     if (FAILED(hr)) throw AudioSinkError("IAudioRenderClient GetService failed");
     sink->impl_->client->Start();
     sink->thread_ = std::thread(&AudioSink::render_loop, sink.get());
+    stats().sinks.fetch_add(1);
     return sink;
 }
 
@@ -130,6 +132,7 @@ double AudioSink::buffered_seconds() const {
 AudioSink::~AudioSink() {
     stop_.store(true);
     if (thread_.joinable()) thread_.join();
+    stats().sinks.fetch_sub(1);
 }
 
 } // namespace wdy

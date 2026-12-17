@@ -54,6 +54,9 @@ private:
     uint64_t network_pos_ = 0;
     bool network_pos_known_ = false;
     Stats stats_;
+    // Reusable read scratch: BlockStore::get fills a whole block (<=1MB);
+    // a fresh vector per FFmpeg read call churned big allocations per open.
+    std::vector<uint8_t> scratch_;
 };
 
 // Builds the read-through AVIO for `network` (an avio_open2 context still owned

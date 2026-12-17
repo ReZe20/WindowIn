@@ -8,6 +8,7 @@
 #include "render/fsr_pipeline.h"
 #include "render/anime4k_chain.h"
 #include "render/blit_pipeline.h"
+#include "native_stats.h"
 
 #include <d3d11.h>
 #include <d3d11_1.h>
@@ -52,6 +53,14 @@ public:
     void render_offscreen(ID3D11Texture2D* texture, uint32_t array_slice);
 
     void resize(uint32_t width, uint32_t height);
+    // Drop cached input views (shader plane SRVs / video-processor input views).
+    // They pin decoded texture slices; without clearing them a released
+    // decoder pool stays alive until the cache wraps around.
+    void release_input_views();
+    // Flush + IDXGIDevice3::Trim: returns freed driver allocations (e.g. a
+    // released D3D11VA surface pool) to the OS. Without Trim the NVIDIA driver
+    // keeps freed texture-array commits until the device is destroyed.
+    void trim_device_memory();
     void set_matrix_transform(float scale_x, float scale_y);
     void set_source_rect(int x, int y, int w, int h);   // zero w/h = full frame
     void set_dest_rect(int x, int y, int w, int h);
@@ -145,6 +154,7 @@ private:
     std::unordered_map<uint64_t, PlaneViews> shader_views_;
     ComPtr<ID3D11Buffer> crop_buffer_;
 
+    CounterToken renderer_token_;
     uint32_t adapter_vendor_ = 0;
     uint32_t sr_mode_ = 0;
     bool vendor_extension_ = false; // driver VSR extension attached to processor_

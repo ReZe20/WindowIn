@@ -17,7 +17,11 @@ set "NINJA=%VSPATH%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
 
 cmake -S . -B build -G Ninja -DCMAKE_MAKE_PROGRAM="%NINJA%\ninja.exe" -DCMAKE_CXX_COMPILER=clang-cl.exe -DCMAKE_BUILD_TYPE=Release
 if errorlevel 1 goto fail
-cmake --build build --config Release
+if "%~1"=="" (
+  cmake --build build --config Release
+) else (
+  cmake --build build --config Release --target %1
+)
 exit /b %ERRORLEVEL%
 
 :nollvm

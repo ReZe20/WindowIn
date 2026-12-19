@@ -2,6 +2,7 @@
 // C ABI for the C# WinUI host (windouyin_player.dll). C++ L4: real Player
 // backing every export. All 28 exports are extern "C" with try/catch boundary.
 #include "player.h"
+#include "decode/d3d11_context.h"
 #include "cache/block_store.h"
 #include "native_stats.h"
 
@@ -32,6 +33,11 @@ WDY_EXPORT void* wdy_player_create() {
 }
 WDY_EXPORT void wdy_player_destroy(void* handle) {
     try { delete static_cast<WdyPlayer*>(handle); } catch (...) {}
+}
+
+// Trim the shared D3D11 device (serialized with player open/teardown inside).
+WDY_EXPORT void wdy_device_trim() {
+    try { wdy::D3d11Context::trim_shared(); } catch (...) {}
 }
 
 // Diagnostics: process-wide live native object counters (one compact line).

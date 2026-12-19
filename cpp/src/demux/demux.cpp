@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 
 namespace wdy {
 namespace {
@@ -92,7 +93,11 @@ Demuxer Demuxer::open_impl(const std::string& path, const HeaderList& headers,
 
     DictGuard opts;
     opts.api = &api;
-    api.avformat_network_init();
+    // avformat_network_init is a process-wide one-shot; concurrent opens
+    // (several stages switching at once) must not race its global TLS/network
+    // setup. Call it exactly once.
+    static std::once_flag net_init_once;
+    std::call_once(net_init_once, [&] { api.avformat_network_init(); });
     auto set = [&](const char* key, const char* value) {
         api.av_dict_set(&opts.d, key, value, 0);
     };

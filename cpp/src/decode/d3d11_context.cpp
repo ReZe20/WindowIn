@@ -11,6 +11,16 @@
 
 namespace wdy {
 
+namespace {
+std::mutex g_shared_mu;
+D3d11Context* g_shared_owner = nullptr; // owner ref only while clones exist
+std::string g_shared_key;
+std::atomic<int> g_shared_clones{0};
+std::mutex g_lifecycle_mu;
+} // namespace
+
+std::mutex& D3d11Context::lifecycle_mutex() { return g_lifecycle_mu; }
+
 ComPtr<IDXGIAdapter> D3d11Context::find_adapter(uint32_t vendor, uint32_t device) {
     ComPtr<IDXGIFactory1> factory;
     HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
@@ -51,18 +61,16 @@ std::unique_ptr<D3d11Context> D3d11Context::create(std::string adapter_spec) {
     const char* shared_env = std::getenv("WDY_SHARED_DEVICE");
     bool use_shared = !(shared_env && std::string(shared_env) == "0");
     if (use_shared) {
-        static std::mutex shared_mu;
-        static D3d11Context* shared_owner = nullptr; // intentional leak (device lives for process)
-        static std::string shared_key;
-        std::lock_guard<std::mutex> lk(shared_mu);
+        std::lock_guard<std::mutex> lk(g_shared_mu);
         std::string key = adapter_spec.empty() ? std::string("auto") : adapter_spec;
-        if (!shared_owner || shared_key != key) {
-            // A new adapter spec replaces the owner; the old one stays leaked
-            // (only a diagnostic override switches adapters mid-process).
-            shared_owner = build_device(key == "auto" ? std::string() : key).release();
-            shared_key = key;
+        if (!g_shared_owner || g_shared_key != key) {
+            // A new adapter spec replaces the owner; drop any old owner that
+            // no live clone references (normally already released).
+            g_shared_owner = build_device(key == "auto" ? std::string() : key).release();
+            g_shared_owner->shared_ = true;
+            g_shared_key = key;
         }
-        return shared_owner->clone();
+        return g_shared_owner->clone();
     }
     return build_device(adapter_spec);
 }
@@ -118,7 +126,29 @@ void D3d11Context::trim_device() {
 D3d11Context::~D3d11Context() {
     if (owns_device_) {
         bump_counter(stats().devices, stats().devices_peak, -1);
+        return;
     }
+
+    // A clone died; when the last player/renderer/decoder clone is gone,
+    // release the process-wide device too. Each video open used to keep the
+    // shared device (~100MB driver private) alive forever even at idle.
+    if (!shared_) {
+        return;
+    }
+    if (g_shared_clones.fetch_sub(1) != 1) {
+        return;
+    }
+
+    D3d11Context* drop = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_shared_mu);
+        if (g_shared_clones.load() == 0 && g_shared_owner && g_shared_owner != this) {
+            drop = g_shared_owner;
+            g_shared_owner = nullptr;
+            g_shared_key.clear();
+        }
+    }
+    delete drop;
 }
 
 std::unique_ptr<D3d11Context> D3d11Context::clone() const {
@@ -126,7 +156,25 @@ std::unique_ptr<D3d11Context> D3d11Context::clone() const {
     c->device_ = device_;
     c->context_ = context_;
     c->gate_ = gate_;
+    c->shared_ = shared_;
+    if (shared_) {
+        g_shared_clones.fetch_add(1);
+    }
     return c;
+}
+
+bool D3d11Context::trim_shared() {
+    std::lock_guard<std::mutex> life(g_lifecycle_mu);
+    std::unique_ptr<D3d11Context> ctx;
+    {
+        std::lock_guard<std::mutex> lk(g_shared_mu);
+        if (!g_shared_owner) {
+            return false;
+        }
+        ctx = g_shared_owner->clone();
+    }
+    ctx->trim_device();
+    return true;
 }
 
 } // namespace wdy

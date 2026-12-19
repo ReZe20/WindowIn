@@ -213,7 +213,10 @@ Player::~Player() { stop(); bump_counter(stats().players, stats().players_peak, 
 
 bool Player::open(const std::string& path, const PlayerConfig& config, double volume) {
     config_ = config; volume_ = volume;
-    state_.reset(); preload_.reset(); d3d11_.reset();
+    {
+        std::lock_guard<std::mutex> d3d(D3d11Context::lifecycle_mutex());
+        state_.reset(); preload_.reset(); d3d11_.reset();
+    }
     suspended_ = false;
     cancel_flag_.store(false);
     path_ = path;
@@ -229,8 +232,10 @@ bool Player::open(const std::string& path, const PlayerConfig& config, double vo
                    std::chrono::steady_clock::now() - t).count();
     };
     try {
+        native_log("open stage=demux %.80s", path.c_str());
         auto demuxer = std::make_shared<Demuxer>(Demuxer::open(path));
         double t_demux = ms_since(open_t0);
+        native_log("open stage=demux-ok %.0fms %.80s", t_demux, path.c_str());
         const StreamInfo* v = demuxer->info().video();
         if (!v) throw std::runtime_error("no video stream");
         const StreamInfo* a = demuxer->info().audio();
@@ -244,18 +249,24 @@ bool Player::open(const std::string& path, const PlayerConfig& config, double vo
         if (!vstream) throw std::runtime_error("no video AVStream");
 
         auto t_after_demux = std::chrono::steady_clock::now();
+        native_log("open stage=device %.80s", path.c_str());
+        std::unique_lock<std::mutex> d3d_life(D3d11Context::lifecycle_mutex());
         d3d11_ = D3d11Context::create();
         double t_ctx = ms_since(t_after_demux);
+        native_log("open stage=device-ok %.0fms %.80s", t_ctx, path.c_str());
         AVRational fps = v->frame_rate;
         DXGI_RATIONAL dxfps{ (UINT)std::max(1, fps.num), (UINT)std::max(1, fps.den) };
         auto renderer = D3d11Renderer::create_for_composition(*d3d11_, config.width, config.height,
                                                                v->width, v->height, dxfps);
         renderer.set_matrix_transform(config.scale_x, config.scale_y);
         double t_renderer = ms_since(t_after_demux);
+        native_log("open stage=renderer-ok %.0fms %.80s", t_renderer, path.c_str());
         // Decoder on a CLONE sharing the same device + gate.
         auto t_before_decoder = std::chrono::steady_clock::now();
         auto video_decoder = D3d11vaDecoder::create(vstream, d3d11_->clone());
         double t_decoder = ms_since(t_before_decoder);
+        native_log("open stage=decoder-ok %.0fms %.80s", t_decoder, path.c_str());
+        d3d_life.unlock();
 
         auto state = std::make_unique<State>();
         state->renderer = std::make_unique<D3d11Renderer>(std::move(renderer));
@@ -280,8 +291,11 @@ bool Player::open(const std::string& path, const PlayerConfig& config, double vo
         state->demux = DemuxWorker::spawn(demuxer, config.max_packet_bytes, 32*1024*1024);
         state->demux_cancel = state->demux.cancel_handle();
         state->decode = DecodeWorker::spawn(std::move(video_decoder), std::max((size_t)1, config.max_video_frames));
-        state_.reset();
-        state_ = std::move(state);
+        {
+            std::lock_guard<std::mutex> d3d(D3d11Context::lifecycle_mutex());
+            state_.reset();
+            state_ = std::move(state);
+        }
         {
             std::lock_guard<std::mutex> lock(cancel_mu_);
             state_cancel_ = state_->demux_cancel;
@@ -295,7 +309,12 @@ bool Player::open(const std::string& path, const PlayerConfig& config, double vo
                    path.c_str(), t_demux, t_ctx, t_renderer, t_decoder,
                    ms_since(t_before_threads), ms_since(open_t0));
         return true;
-    } catch (const std::exception& e) { last_error_ = e.what(); d3d11_.reset(); return false; }
+    } catch (const std::exception& e) {
+        last_error_ = e.what();
+        std::lock_guard<std::mutex> d3d(D3d11Context::lifecycle_mutex());
+        d3d11_.reset();
+        return false;
+    }
 }
 
 struct Player::PreloadState {
@@ -319,7 +338,10 @@ struct Player::PreloadState {
 
 bool Player::open_preload(const std::string& path, const PlayerConfig& config, double volume) {
     config_ = config; volume_ = volume;
-    state_.reset(); preload_.reset(); d3d11_.reset();
+    {
+        std::lock_guard<std::mutex> d3d(D3d11Context::lifecycle_mutex());
+        state_.reset(); preload_.reset(); d3d11_.reset();
+    }
     suspended_ = false;
     cancel_flag_.store(false);
     path_ = path;
@@ -343,6 +365,7 @@ bool Player::open_preload(const std::string& path, const PlayerConfig& config, d
         }
         if (!vstream) throw std::runtime_error("no video AVStream");
 
+        std::unique_lock<std::mutex> d3d_life(D3d11Context::lifecycle_mutex());
         d3d11_ = D3d11Context::create();
         AVRational fps = v->frame_rate;
         DXGI_RATIONAL dxfps{ (UINT)std::max(1, fps.num), (UINT)std::max(1, fps.den) };
@@ -363,6 +386,7 @@ bool Player::open_preload(const std::string& path, const PlayerConfig& config, d
         pre->config = config;
         pre->volume = volume;
         pre->decoder.emplace(D3d11vaDecoder::create(vstream, d3d11_->clone(), kPreloadMiniPoolSurfaces));
+        d3d_life.unlock();
 
         const Ffmpeg& ff = Ffmpeg::ensure_loaded();
         const FfmpegApi& api = ff.api();
@@ -441,9 +465,12 @@ bool Player::open_preload(const std::string& path, const PlayerConfig& config, d
         // First frame is already presented into the swapchain; the mini
         // decoder and its 6-surface pool are no longer needed. Drop cached
         // input views first (they pin decoded slices), then the decoder.
-        pre->renderer->release_input_views();
-        pre->decoder.reset();
-        pre->renderer->trim_device_memory();
+        {
+            std::lock_guard<std::mutex> d3d(D3d11Context::lifecycle_mutex());
+            pre->renderer->release_input_views();
+            pre->decoder.reset();
+            pre->renderer->trim_device_memory();
+        }
         double spool_mb = (double)pre->spool_bytes / (1024.0 * 1024.0);
         bool handoff = pre->handoff_ready;
         double first = pre->first_pts_seconds;
@@ -457,6 +484,7 @@ bool Player::open_preload(const std::string& path, const PlayerConfig& config, d
         return true;
     } catch (const std::exception& e) {
         last_error_ = e.what();
+        std::lock_guard<std::mutex> d3d(D3d11Context::lifecycle_mutex());
         preload_.reset();
         d3d11_.reset();
         return false;
@@ -481,6 +509,7 @@ bool Player::promote(double volume) {
             if (s->index == preload_->audio_index) astream = s;
         }
         if (!vstream) throw std::runtime_error("promote: no video AVStream");
+        std::unique_lock<std::mutex> d3d_life(D3d11Context::lifecycle_mutex());
         if (!d3d11_) d3d11_ = D3d11Context::create();
         auto video_decoder = D3d11vaDecoder::create(vstream, d3d11_->clone());
 
@@ -514,6 +543,7 @@ bool Player::promote(double volume) {
                                             std::max((size_t)1, config_.max_video_frames));
         preload_.reset();
         state_ = std::move(state);
+        d3d_life.unlock();
         {
             std::lock_guard<std::mutex> lock(cancel_mu_);
             state_cancel_ = state_->demux_cancel;
@@ -568,7 +598,10 @@ bool Player::resume() {
     if (!state_ || !state_->suspended || path_.empty()) return false;
     auto& s = *state_;
     try {
-        if (!d3d11_) d3d11_ = D3d11Context::create();
+        if (!d3d11_) {
+            std::lock_guard<std::mutex> d3d(D3d11Context::lifecycle_mutex());
+            if (!d3d11_) d3d11_ = D3d11Context::create();
+        }
         double resume_pos = std::max(0.0, s.position);
         // 回滑票据：suspend 时扣下的 Demuxer 还开着（AVFormatContext + range
         // 会话），直接 seek 回原地就能重新解码，省掉网络 open/find_stream_info。
@@ -599,7 +632,10 @@ bool Player::resume() {
             if (a && st->index == a->index) astream = st;
         }
         if (!vstream) throw std::runtime_error("no video AVStream");
-        auto video_decoder = D3d11vaDecoder::create(vstream, d3d11_->clone());
+        D3d11vaDecoder video_decoder = [&] {
+            std::lock_guard<std::mutex> d3d(D3d11Context::lifecycle_mutex());
+            return D3d11vaDecoder::create(vstream, d3d11_->clone());
+        }();
         s.audio_decoder.reset();
         s.audio_sink.reset();
         if (astream && !std::getenv("WDY_DIAG_NO_AUDIO")) {
@@ -743,10 +779,13 @@ void Player::stop() {
         state_cancel_.reset();
         preload_cancel_.reset();
     }
-    state_.reset();
-    preload_.reset();
-    if (d3d11_) d3d11_->trim_device();
-    d3d11_.reset();
+    {
+        std::lock_guard<std::mutex> d3d(D3d11Context::lifecycle_mutex());
+        state_.reset();
+        preload_.reset();
+        if (d3d11_) d3d11_->trim_device();
+        d3d11_.reset();
+    }
     suspended_ = false;
     paused_ = false;
     last_error_.clear();

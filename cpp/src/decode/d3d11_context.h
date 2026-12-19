@@ -51,6 +51,14 @@ public:
     // NVIDIA driver keeps freed allocations committed while the device lives.
     void trim_device();
 
+    // Trim the process-wide shared device (if one was ever created).
+    static bool trim_shared();
+
+    // Serializes shared-device create/renderer/decoder setup, teardown and trim.
+    // Multiple stages can open videos at once; a trim running concurrently with
+    // a new renderer/decoder create crashed inside the NVIDIA driver.
+    static std::mutex& lifecycle_mutex();
+
 private:
     D3d11Context() = default;
     static std::unique_ptr<D3d11Context> build_device(const std::string& adapter_spec);
@@ -60,6 +68,7 @@ private:
     ComPtr<ID3D11DeviceContext> context_;
     std::shared_ptr<std::mutex> gate_;
     bool owns_device_ = false;
+    bool shared_ = false;
 };
 
 } // namespace wdy

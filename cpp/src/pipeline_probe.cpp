@@ -30,7 +30,7 @@ int main(int argc, char** argv) {
 
         auto d3d11 = wdy::D3d11Context::create();
         auto decoder = wdy::D3d11vaDecoder::create(avstream, std::move(d3d11));
-        auto dw = wdy::DemuxWorker::spawn(std::move(demuxer), 64*1024, 8*1024*1024);
+        auto dw = wdy::DemuxWorker::spawn(std::make_shared<wdy::Demuxer>(std::move(demuxer)), 64*1024, 8*1024*1024);
         auto decw = wdy::DecodeWorker::spawn(std::move(decoder), 8);
 
         uint64_t generation = 0;

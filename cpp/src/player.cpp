@@ -217,6 +217,11 @@ bool Player::open(const std::string& path, const PlayerConfig& config, double vo
     suspended_ = false;
     cancel_flag_.store(false);
     path_ = path;
+    {
+        std::lock_guard<std::mutex> lock(cancel_mu_);
+        state_cancel_.reset();
+        preload_cancel_.reset();
+    }
     pending_seek_.reset(); pending_content_rect_.reset(); last_error_.clear();
     auto open_t0 = std::chrono::steady_clock::now();
     auto ms_since = [](std::chrono::steady_clock::time_point t) {
@@ -277,6 +282,10 @@ bool Player::open(const std::string& path, const PlayerConfig& config, double vo
         state->decode = DecodeWorker::spawn(std::move(video_decoder), std::max((size_t)1, config.max_video_frames));
         state_.reset();
         state_ = std::move(state);
+        {
+            std::lock_guard<std::mutex> lock(cancel_mu_);
+            state_cancel_ = state_->demux_cancel;
+        }
         apply_pending_content_rect();
         apply_super_resolution();
         state_->set_paused(paused_);
@@ -314,6 +323,11 @@ bool Player::open_preload(const std::string& path, const PlayerConfig& config, d
     suspended_ = false;
     cancel_flag_.store(false);
     path_ = path;
+    {
+        std::lock_guard<std::mutex> lock(cancel_mu_);
+        state_cancel_.reset();
+        preload_cancel_.reset();
+    }
     pending_seek_.reset(); pending_content_rect_.reset(); last_error_.clear();
     paused_ = true;
     try {
@@ -434,6 +448,10 @@ bool Player::open_preload(const std::string& path, const PlayerConfig& config, d
         bool handoff = pre->handoff_ready;
         double first = pre->first_pts_seconds;
         preload_ = std::move(pre);
+        {
+            std::lock_guard<std::mutex> lock(cancel_mu_);
+            preload_cancel_ = preload_->demuxer->cancel_handle();
+        }
         native_log("preload %.80s: mini=%d spool=%.1fMB handoff=%d first=%.2fs",
                    path.c_str(), kPreloadMiniPoolSurfaces, spool_mb, handoff ? 1 : 0, first);
         return true;
@@ -496,6 +514,11 @@ bool Player::promote(double volume) {
                                             std::max((size_t)1, config_.max_video_frames));
         preload_.reset();
         state_ = std::move(state);
+        {
+            std::lock_guard<std::mutex> lock(cancel_mu_);
+            state_cancel_ = state_->demux_cancel;
+            preload_cancel_.reset();
+        }
         paused_ = true;
         apply_pending_content_rect();
         apply_super_resolution();
@@ -625,6 +648,10 @@ bool Player::resume() {
         s.suspended = false;
         suspended_ = false;
         paused_ = true;
+        {
+            std::lock_guard<std::mutex> lock(cancel_mu_);
+            state_cancel_ = s.demux_cancel;
+        }
         apply_pending_content_rect();
         apply_super_resolution();
         stats().sources_created.fetch_add(1);
@@ -711,6 +738,11 @@ void Player::set_paused(bool p) {
 }
 void Player::set_volume(double v) { volume_ = v; if (state_ && !state_->suspended) state_->set_volume(v); }
 void Player::stop() {
+    {
+        std::lock_guard<std::mutex> lock(cancel_mu_);
+        state_cancel_.reset();
+        preload_cancel_.reset();
+    }
     state_.reset();
     preload_.reset();
     if (d3d11_) d3d11_->trim_device();
@@ -825,8 +857,17 @@ void Player::set_b2lite_counts(uint32_t sw, uint32_t sh, const uint64_t* rows, s
 }
 void Player::cancel() {
     cancel_flag_.store(true);
-    if (state_ && state_->demux_cancel) state_->demux_cancel->store(true);
-    if (preload_ && preload_->demuxer) preload_->demuxer->cancel();
+    // open()/open_preload() reset and reassign state_/preload_ on the worker
+    // thread; reading those unique_ptrs here was a real use-after-free. Only
+    // copy the independent cancel flags under the lock.
+    std::shared_ptr<std::atomic<bool>> state, preload;
+    {
+        std::lock_guard<std::mutex> lock(cancel_mu_);
+        state = state_cancel_;
+        preload = preload_cancel_;
+    }
+    if (state) state->store(true);
+    if (preload) preload->store(true);
 }
 void Player::apply_pending_content_rect() {
     D3d11Renderer* renderer = nullptr;

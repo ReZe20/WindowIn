@@ -14,6 +14,7 @@
 #include <atomic>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -99,6 +100,13 @@ private:
     std::string path_;
     bool suspended_ = false;
     std::atomic<bool> cancel_flag_{false};
+
+    // cancel() is called from the UI thread while open()/open_preload() may be
+    // resetting state_/preload_ on the worker. Never read those unique_ptrs in
+    // cancel(); keep copies of the live demux cancel flags here instead.
+    std::mutex cancel_mu_;
+    std::shared_ptr<std::atomic<bool>> state_cancel_;
+    std::shared_ptr<std::atomic<bool>> preload_cancel_;
     PlayerConfig config_;
     bool paused_ = false;
     double volume_ = 100.0;

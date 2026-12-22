@@ -47,8 +47,8 @@ public:
         DXGI_RATIONAL frame_rate);
 
     // Present one decoded frame (vsync). texture = ID3D11Texture2D*, slice = array index.
-    void render(ID3D11Texture2D* texture, uint32_t array_slice);
-    void render_no_wait(ID3D11Texture2D* texture, uint32_t array_slice);
+    bool render(ID3D11Texture2D* texture, uint32_t array_slice);
+    bool render_no_wait(ID3D11Texture2D* texture, uint32_t array_slice);
     // Convert+draw one frame WITHOUT presenting (throughput probe / offscreen).
     void render_offscreen(ID3D11Texture2D* texture, uint32_t array_slice);
 
@@ -88,7 +88,7 @@ private:
         uint32_t width, uint32_t height, uint32_t source_width, uint32_t source_height,
         DXGI_RATIONAL frame_rate);
 
-    void render_with_present(ID3D11Texture2D* texture, uint32_t array_slice, int sync_interval);
+    bool render_with_present(ID3D11Texture2D* texture, uint32_t array_slice, int sync_interval);
     bool render_shader(ID3D11Texture2D* texture, uint32_t array_slice);
     bool render_sr(ID3D11Texture2D* texture, uint32_t array_slice);
     bool render_anime4k(ID3D11Texture2D* texture, uint32_t array_slice);
@@ -110,7 +110,7 @@ private:
     void reset_video_processor();
     void enable_vendor_vsr(int kind);
     void apply_vsr_extension(int kind);
-    void present(uint32_t sync_interval);
+    bool present(uint32_t sync_interval);
     RECT aspect_dest_rect() const;
     void apply_aspect_dest_rect();
     void set_dest_rect_inner(const RECT* rect);

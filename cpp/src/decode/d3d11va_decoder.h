@@ -56,7 +56,7 @@ public:
     D3d11vaDecoder(const D3d11vaDecoder&) = delete;
     D3d11vaDecoder& operator=(const D3d11vaDecoder&) = delete;
 
-    void send_packet(const AVPacket* packet);
+    void send_packet(const AVPacket* packet, bool discard_nonref = false);
     DecodedFrame receive_frame();   // throws FrameUnavailable on EAGAIN/EOF
     void flush();                    // send NULL to drain delayed frames
     void flush_buffers();            // reset after seek

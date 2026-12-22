@@ -6,11 +6,11 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # Keep MSVC ABI: clang-cl uses the MSVC CRT and linker from vcvars64.
-add_compile_options(/EHsc /W4)
+add_compile_options(/EHsc /W4 /utf-8 /Zc:__cplusplus)
 add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 
 # The player DLL: full pipeline (L0-L4). Self-contained: FFmpeg loaded at
-# runtime; all our own layers compiled in. C ABI stays 28 undecorated exports.
+# runtime; all our own layers compiled in. Exports checked against NativePlayer.cs.
 add_library(windouyin_player SHARED
     src/capi.cpp
     src/player.cpp
@@ -225,7 +225,8 @@ add_executable(player_leak_probe src/player_leak_probe.cpp)
 target_link_libraries(player_leak_probe PRIVATE psapi)
 
 # Leak probe: D3D11 device / composition swapchain create-release loop.
-add_executable(dxgi_leak_probe src/dxgi_leak_probe.cpp)
+add_executable(dxgi_leak_probe src/dxgi_leak_probe.cpp src/decode/d3d11_context.cpp src/env_util.cpp)
+target_include_directories(dxgi_leak_probe PRIVATE src)
 target_link_libraries(dxgi_leak_probe PRIVATE d3d11 dxgi psapi)
 
 # L4b probe: WASAPI sink ring buffer / clock / no-device degrade.

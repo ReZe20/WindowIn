@@ -4,6 +4,7 @@
 // Rust serde_json index -- a Rust<->C++ switch just rebuilds the index).
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -36,14 +37,18 @@ public:
 
     // Writes one block. Returns false on invalid length / IO error.
     bool put(const CacheKey& key, uint64_t total_len, uint64_t block,
-             const uint8_t* data, size_t len, EntryHint hint);
+             const uint8_t* data, size_t len, EntryHint hint, uint64_t epoch = UINT64_MAX);
     bool has(const CacheKey& key, uint64_t block) const;
     // Reads one cached block into `out` (verifies the stored length).
-    bool get(const CacheKey& key, uint64_t block, std::vector<uint8_t>& out) const;
+    bool get(const CacheKey& key, uint64_t block, std::vector<uint8_t>& out);
     uint64_t used_bytes() const;
 
     // Process-wide shared store (C ABI cache_put/cache_has share one instance).
     static BlockStore* shared();
+    static bool enabled() { return enabled_.load(); }
+    static void set_enabled(bool enabled);
+    void clear();
+    uint64_t epoch() const { return epoch_.load(); }
 
 private:
     struct Entry {
@@ -57,7 +62,7 @@ private:
     BlockStore() = default;
     void load_index();
     void reconcile();
-    void clean_pending();
+    void clean_orphans();
     void enforce_budget();
     uint64_t used_bytes_locked() const;
     void save_index();
@@ -71,6 +76,8 @@ private:
     // Rust's SharedBlockStore is Arc<Mutex<BlockStore>>; keep the same
     // serialisation here because the demux range-reader and the C# prefetcher
     // (capi cache_put/cache_has) touch the same process-wide instance.
+    inline static std::atomic<bool> enabled_{true};
+    std::atomic<uint64_t> epoch_{0};
     mutable std::mutex mu_;
     std::unordered_map<std::string, Entry> entries_;
 };

@@ -224,9 +224,13 @@ D3d11vaDecoder D3d11vaDecoder::create(AVStream* stream, std::unique_ptr<D3d11Con
     return out;
 }
 
-void D3d11vaDecoder::send_packet(const AVPacket* packet) {
+void D3d11vaDecoder::send_packet(const AVPacket* packet, bool discard_nonref) {
     auto lock = d3d11_->lock_device();
-    int code = ffmpeg_->api().avcodec_send_packet(codec_context_, packet);
+    const auto& api = ffmpeg_->api();
+    constexpr int AVDISCARD_NONREF = 8, AVDISCARD_DEFAULT = 0;
+    if (discard_nonref) api.av_opt_set_int(codec_context_, "skip_frame", AVDISCARD_NONREF, 0);
+    int code = api.avcodec_send_packet(codec_context_, packet);
+    if (discard_nonref) api.av_opt_set_int(codec_context_, "skip_frame", AVDISCARD_DEFAULT, 0);
     if (code < 0) throw DecoderError(std::string("send_packet: ") + ffmpeg_->error_string(code));
 }
 DecodedFrame D3d11vaDecoder::receive_frame() {

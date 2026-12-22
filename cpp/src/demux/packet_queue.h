@@ -28,6 +28,7 @@ public:
     PacketItem(const PacketItem&) = delete;
     PacketItem& operator=(const PacketItem&) = delete;
 
+    PacketItem clone() const { return PacketItem(ffmpeg_->api().av_packet_clone(packet_), generation_, ffmpeg_); }
     AVPacket* packet() const { return packet_; }
     uint64_t generation() const { return generation_; }
     size_t size() const { return size_; }
@@ -42,6 +43,8 @@ private:
     const Ffmpeg* ffmpeg_ = nullptr;
 };
 
+enum class BufferedSeek { Miss, Replay, Advance };
+
 // Fixed-byte-budget packet queue. Producer blocks when full; consumer uses
 // non-blocking try_pop. mark_eof (normal EOS) still permits push_front requeue;
 // close (stop/error) does not.
@@ -49,7 +52,9 @@ class PacketQueue {
 public:
     explicit PacketQueue(size_t max_bytes);
     bool push(PacketItem item);      // blocks for room; false if closed
-    bool try_pop(PacketItem& out);
+    void wait_for_preroll();
+    bool try_pop(PacketItem& out, bool retain);
+    BufferedSeek seek_buffered(uint64_t generation, int video, int64_t target, int64_t current);
     bool push_front(PacketItem item); // decode backpressure requeue
     void clear();
     void close();                     // hard close (stop/error)
@@ -67,11 +72,14 @@ public:
 private:
     struct State {
         std::deque<PacketItem> items;
+        size_t cursor = 0;
+        size_t history_bytes = 0;
         size_t bytes = 0;
         bool closed = false;
         bool eof = false;
         uint64_t eof_generation = 0;
     };
+    void trim_history(size_t budget);
     mutable std::mutex mu_;
     std::condition_variable cv_;
     State state_;
@@ -83,9 +91,7 @@ struct DemuxCommand {
     enum Kind { Seek, Stop } kind;
     double seconds = 0.0;
     uint64_t generation = 0;
-    // skip_seek: the owner already seeked the demuxer (resume from a parked
-    // ticket); the worker only adopts the new generation and reopens the queue.
-    bool skip_seek = false;
+    bool reopen = false;
 };
 
 // Unbounded command channel (shared between worker thread and owner).
@@ -93,6 +99,7 @@ struct CommandChannel {
     std::mutex mu;
     std::condition_variable cv;
     std::deque<DemuxCommand> q;
+    std::string error;
     bool closed = false;
 };
 
@@ -111,7 +118,11 @@ public:
     DemuxWorker(const DemuxWorker&) = delete;
     DemuxWorker& operator=(const DemuxWorker&) = delete;
 
-    bool try_pop(PacketItem& out) { return queue_->try_pop(out); }
+    void wait_for_preroll() { queue_->wait_for_preroll(); }
+    bool try_pop(PacketItem& out, bool retain = false) { return queue_->try_pop(out, retain); }
+    BufferedSeek seek_buffered(uint64_t generation, int video, int64_t target, int64_t current) {
+        return queue_->seek_buffered(generation, video, target, current);
+    }
     bool is_closed() const { return queue_->is_closed(); }
     bool is_closed_for(uint64_t generation) const { return queue_->is_closed_for(generation); }
     bool is_empty() const { return queue_->is_empty(); }
@@ -121,7 +132,7 @@ public:
 
     // Seeks: clear+reopen immediately so the render loop doesn't latch EOF on
     // an empty queue before the demux thread applies the seek.
-    void seek(double seconds, uint64_t generation);
+    void seek(double seconds, uint64_t generation, bool reopen = false);
     // Take the demuxer back after stop() (parked resume ticket). The worker
     // thread must already be joined; the caller owns the returned handle.
     std::shared_ptr<Demuxer> take_demuxer() { return std::move(demux_); }
@@ -133,8 +144,6 @@ private:
     std::shared_ptr<PacketQueue> queue_;
     std::shared_ptr<std::atomic<bool>> cancel_;
     std::shared_ptr<CommandChannel> commands_;
-    std::shared_ptr<std::mutex> error_mu_;
-    std::shared_ptr<std::string> error_;
     std::thread thread_;
 };
 

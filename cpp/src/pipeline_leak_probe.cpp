@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <thread>
 
 static long long private_bytes() {
@@ -163,12 +164,12 @@ int main(int argc, char** argv) {
     for (int i = 0; i <= cycles; ++i) {
         if (i < cycles) {
             try {
-                auto demuxer = wdy::Demuxer::open(url);
-                const wdy::StreamInfo* v = demuxer.info().video();
+                auto demuxer = std::make_shared<wdy::Demuxer>(wdy::Demuxer::open(url));
+                const wdy::StreamInfo* v = demuxer->info().video();
                 int video_index = v ? v->index : -1;
                 AVStream* avstream = nullptr;
-                for (unsigned s = 0; s < demuxer.context()->nb_streams; ++s) {
-                    AVStream* st = demuxer.context()->streams[s];
+                for (unsigned s = 0; s < demuxer->context()->nb_streams; ++s) {
+                    AVStream* st = demuxer->context()->streams[s];
                     if (st && st->index == video_index) { avstream = st; break; }
                 }
                 if (full && !avstream) { std::printf("no video stream\n"); return 1; }
@@ -178,7 +179,7 @@ int main(int argc, char** argv) {
                     auto decoder = wdy::D3d11vaDecoder::create(avstream, std::move(d3d11));
                     decw = std::make_unique<wdy::DecodeWorker>(wdy::DecodeWorker::spawn(std::move(decoder), 8));
                 }
-                auto dw = wdy::DemuxWorker::spawn(std::make_shared<wdy::Demuxer>(std::move(demuxer)), 64 * 1024, 8 * 1024 * 1024);
+                auto dw = wdy::DemuxWorker::spawn(std::move(demuxer), 64 * 1024, 8 * 1024 * 1024);
                 // Pump up to ~6 video frames (or 600ms).
                 int frames = 0;
                 auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);

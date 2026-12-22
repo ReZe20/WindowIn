@@ -59,7 +59,7 @@ public:
     bool is_suspended() const { return suspended_; }
 
     // One composition tick: pump packets, decode, present when due.
-    void render_tick();
+    bool render_tick();
     // Diagnostics: accumulates render-tick cost, logs a summary every 120 ticks.
     void record_tick_ms(double ms);
 
@@ -74,8 +74,10 @@ public:
     int video_height() const;
     double position_seconds() const;
     double duration_seconds() const;
+    bool is_seeking() const;
     bool is_paused() const { return paused_; }
     bool has_frame() const;
+    uint64_t last_presented(double& seconds) const;
     int get_content_rect(uint32_t& x, uint32_t& y, uint32_t& w, uint32_t& h) const;
     void* swap_chain_raw() const;             // AddRef'd IUnknown*
     void set_content_rect(const ContentRect* rect);
@@ -118,7 +120,6 @@ private:
     int tick_slow_ = 0;
     std::string last_error_;
     std::optional<double> pending_seek_;
-    std::chrono::steady_clock::time_point pending_seek_at_{};
     std::optional<ContentRect> pending_content_rect_;
     uint32_t sr_mode_ = 0;
     float sr_scale_ = 0.0f;

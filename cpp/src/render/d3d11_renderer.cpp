@@ -847,48 +847,46 @@ void D3d11Renderer::render_video_processor(ID3D11Texture2D* texture, uint32_t ar
     }
 }
 
-void D3d11Renderer::present(uint32_t sync) {
+bool D3d11Renderer::present(uint32_t sync) {
     UINT flags = sync == 0 ? DXGI_PRESENT_DO_NOT_WAIT : 0;
     HRESULT hr = swap_chain_->Present(sync, flags);
     // DO_NOT_WAIT returns WAS_STILL_DRAWING while the GPU is busy: the frame is
     // simply skipped this tick. Throwing here aborted the whole render tick and
     // froze playback (seen after quality switches / heavy VSR chains).
-    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return;
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return false;
     if (FAILED(hr)) {
         native_log("Present failed hr=0x%08X", (unsigned)hr);
-        // Never kill the tick on present failure; the next tick retries.
     }
+    // A composition swap chain may be occluded until WinUI attaches it.
+    // Count successful submissions, including DXGI_STATUS_OCCLUDED.
+    return SUCCEEDED(hr);
 }
 
-void D3d11Renderer::render_with_present(ID3D11Texture2D* texture, uint32_t slice, int sync) {
+bool D3d11Renderer::render_with_present(ID3D11Texture2D* texture, uint32_t slice, int sync) {
     std::lock_guard<std::mutex> lk(*gate_);
     if (anime4k_ && render_anime4k(texture, slice)) {
-        if (sync >= 0) present((uint32_t)sync);
-        return;
+        return sync < 0 || present((uint32_t)sync);
     }
     if (fsr_ && render_sr(texture, slice)) {
-        if (sync >= 0) present((uint32_t)sync);
-        return;
+        return sync < 0 || present((uint32_t)sync);
     }
     if (vendor_extension_ && sr_scale_ > 0.0f && vendor_vsr_kind() != 0) {
         try {
             render_vsr(texture, slice);
-            if (sync >= 0) present((uint32_t)sync);
-            return;
+            return sync < 0 || present((uint32_t)sync);
         } catch (const std::exception& e) {
             native_log("render_vsr failed: %s", e.what());
             // fall through to the plain video-processor path
         }
     }
     if (render_shader(texture, slice)) {
-        if (sync >= 0) present((uint32_t)sync);
-        return;
+        return sync < 0 || present((uint32_t)sync);
     }
     render_video_processor(texture, slice);
-    if (sync >= 0) present((uint32_t)sync);
+    return sync < 0 || present((uint32_t)sync);
 }
-void D3d11Renderer::render(ID3D11Texture2D* t, uint32_t s) { render_with_present(t, s, 1); }
-void D3d11Renderer::render_no_wait(ID3D11Texture2D* t, uint32_t s) { render_with_present(t, s, 0); }
+bool D3d11Renderer::render(ID3D11Texture2D* t, uint32_t s) { return render_with_present(t, s, 1); }
+bool D3d11Renderer::render_no_wait(ID3D11Texture2D* t, uint32_t s) { return render_with_present(t, s, 0); }
 void D3d11Renderer::render_offscreen(ID3D11Texture2D* t, uint32_t s) { render_with_present(t, s, -1); }
 
 } // namespace wdy

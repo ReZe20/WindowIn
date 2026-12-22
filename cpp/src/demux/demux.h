@@ -40,6 +40,7 @@ struct StreamInfo {
 };
 
 struct MediaInfo {
+    double network_open_ms = 0.0;
     std::string path;
     std::string format_name, format_long_name;
     bool has_duration = false;

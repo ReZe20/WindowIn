@@ -64,11 +64,11 @@ std::unique_ptr<D3d11Context> D3d11Context::create(std::string adapter_spec) {
         std::lock_guard<std::mutex> lk(g_shared_mu);
         std::string key = adapter_spec.empty() ? std::string("auto") : adapter_spec;
         if (!g_shared_owner || g_shared_key != key) {
-            // A new adapter spec replaces the owner; drop any old owner that
-            // no live clone references (normally already released).
-            g_shared_owner = build_device(key == "auto" ? std::string() : key).release();
-            g_shared_owner->shared_ = true;
+            auto replacement = build_device(key == "auto" ? std::string() : key);
             g_shared_key = key;
+            delete g_shared_owner;
+            g_shared_owner = replacement.release();
+            g_shared_owner->shared_ = true;
         }
         return g_shared_owner->clone();
     }
@@ -100,10 +100,17 @@ std::unique_ptr<D3d11Context> D3d11Context::build_device(const std::string& adap
 
     ComPtr<ID3D11Multithread> mt;
     if (SUCCEEDED(ctx->device_.As(&mt))) mt->SetMultithreadProtected(TRUE);
-    ctx->gate_ = std::make_shared<std::mutex>();
+    // Renderer and decoder clones retain both the COM interfaces and this
+    // gate. Count the device until the last user of the old adapter exits.
+    struct DeviceGate final : std::mutex {
+        DeviceGate() {
+            bump_counter(stats().devices, stats().devices_peak, 1);
+            stats().devices_created.fetch_add(1);
+        }
+        ~DeviceGate() { bump_counter(stats().devices, stats().devices_peak, -1); }
+    };
+    ctx->gate_ = std::make_shared<DeviceGate>();
     ctx->owns_device_ = true;
-    bump_counter(stats().devices, stats().devices_peak, 1);
-    stats().devices_created.fetch_add(1);
     return ctx;
 }
 
@@ -125,7 +132,6 @@ void D3d11Context::trim_device() {
 
 D3d11Context::~D3d11Context() {
     if (owns_device_) {
-        bump_counter(stats().devices, stats().devices_peak, -1);
         return;
     }
 

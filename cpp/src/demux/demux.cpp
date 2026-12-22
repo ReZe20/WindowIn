@@ -2,6 +2,7 @@
 // Keep comments ASCII.
 #include "demux/demux.h"
 #include "native_log.h"
+#include <chrono>
 #include "demux/range_cache.h"
 
 #include <algorithm>
@@ -118,8 +119,11 @@ Demuxer Demuxer::open_impl(const std::string& path, const HeaderList& headers,
         // Pre-open HTTP AVIO so headers/timeout apply before probing.
         ctx = api.avformat_alloc_context();
         if (!ctx) { throw FfmpegError("avformat_alloc_context returned null"); }
+        auto network_start = std::chrono::steady_clock::now();
         int io_code = api.avio_open2(&self.io_, path.c_str(), AVIO_FLAG_READ,
                                      self.interrupt_.get(), &opts.d);
+        self.info_.network_open_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - network_start).count();
         if (io_code < 0) {
             api.avformat_free_context(ctx);
             std::string msg = self.ffmpeg_->error_string(io_code);
@@ -147,7 +151,7 @@ Demuxer Demuxer::open_impl(const std::string& path, const HeaderList& headers,
 
     if (code < 0 || !ctx) {
         std::string msg = self.ffmpeg_->error_string(code);
-        if (self.io_) { api.avio_closep(&self.io_); }
+        // release() distinguishes a custom range AVIO from the network handle.
         throw FfmpegError("avformat_open_input failed: " + msg);
     }
 
@@ -245,7 +249,7 @@ StreamInfo Demuxer::stream_info(AVStream* stream, AVCodec* /*dummy*/) {
 void Demuxer::seek(double seconds) {
     int64_t target = (int64_t)(std::max(0.0, seconds) * (double)AV_TIME_BASE);
     const FfmpegApi& api = ffmpeg_->api();
-    int code = api.avformat_seek_file(context_, -1, INT64_MIN, target, INT64_MAX, AVSEEK_FLAG_BACKWARD);
+    int code = api.avformat_seek_file(context_, -1, INT64_MIN, target, target, AVSEEK_FLAG_BACKWARD);
     if (code < 0) throw FfmpegError(std::string("seek: ") + ffmpeg_->error_string(code));
     if (!std::getenv("WDY_NO_AVFORMAT_FLUSH")) api.avformat_flush(context_);
 }

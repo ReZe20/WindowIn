@@ -9,24 +9,22 @@ if not defined VSPATH goto novs
 call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" >nul
 
 set "LLVMBIN=%VSPATH%\VC\Tools\Llvm\x64\bin"
-if not exist "%LLVMBIN%\clang-cl.exe" goto nollvm
-set "PATH=%LLVMBIN%;%PATH%"
+set "COMPILER=cl.exe"
+if exist "%LLVMBIN%\clang-cl.exe" (
+    set "COMPILER=clang-cl.exe"
+    set "PATH=%LLVMBIN%;%PATH%"
+)
 
 set "CMAKE=%VSPATH%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 set "NINJA=%VSPATH%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
 
-cmake -S . -B build -G Ninja -DCMAKE_MAKE_PROGRAM="%NINJA%\ninja.exe" -DCMAKE_CXX_COMPILER=clang-cl.exe -DCMAKE_BUILD_TYPE=Release
+"%CMAKE%" -S . -B build -G Ninja -DCMAKE_MAKE_PROGRAM="%NINJA%\ninja.exe" -DCMAKE_CXX_COMPILER=%COMPILER% -DCMAKE_BUILD_TYPE=Release
 if errorlevel 1 goto fail
-if "%~1"=="" (
-  cmake --build build --config Release
-) else (
-  cmake --build build --config Release --target %1
-)
+"%CMAKE%" --build build --config Release %*
+if errorlevel 1 exit /b 1
+if not exist "build\windouyin_player.dll" exit /b 0
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0check-exports.ps1"
 exit /b %ERRORLEVEL%
-
-:nollvm
-echo [build.bat] LLVM/clang-cl not found at %LLVMBIN% - install LLVM first.
-exit /b 1
 
 :novs
 echo [build.bat] Visual Studio C++ tools not found.

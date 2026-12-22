@@ -1,6 +1,7 @@
 #define NOMINMAX
 // Player state machine implementation. Keep comments ASCII.
 #include "player.h"
+#include "demux/range_cache.h"
 #include "native_log.h"
 #include "native_stats.h"
 
@@ -19,6 +20,12 @@ namespace {
 constexpr int kPreloadMiniPoolSurfaces = 6;
 constexpr size_t kPreloadSpoolCapBytes = 8 * 1024 * 1024;
 constexpr ULONGLONG kPreloadFirstFrameTimeoutMs = 5000;
+
+using Clock = std::chrono::steady_clock;
+
+double ms_since(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
 
 long long current_private_bytes() {
     PROCESS_MEMORY_COUNTERS_EX pmc{};
@@ -66,7 +73,10 @@ struct Player::State {
     std::unique_ptr<AudioSink> audio_sink;
     std::shared_ptr<std::atomic<bool>> demux_cancel;
     uint64_t generation = 0;
+    uint64_t packet_generation = 0;
     std::deque<DecodedFrame> held_frames;
+    std::optional<DecodedFrame> retry_frame;
+    Clock::time_point present_blocked{};
     int video_index = -1;
     int audio_index = -1;
     uint32_t video_width = 0, video_height = 0;
@@ -76,17 +86,22 @@ struct Player::State {
     double time_base = 0.0;
     double duration = 0.0;
     double position = 0.0;
-    bool seek_clock_pending = false;
     uint64_t rendered_frames = 0;
+    double presented_pts = 0.0;
     double max_audio_seconds = 2.0;
     bool decode_drain_sent = false;
     bool seek_in_flight = false;
+    unsigned retries = 0;
+    Clock::time_point waiting_since{};
+    bool failed = false;
     std::chrono::steady_clock::time_point seek_started{};
     bool waiting_for_keyframe = false;
-    // 票据续播：解出来的帧可能从更早的关键帧开始，先丢掉 target 之前的帧
-    // 再把时钟钉到 target，避免回滑后从片头/上一个关键帧重新播一遍。
-    double drop_to = -1.0;
+    double audio_drop_to = -1.0;
+    double last_audio_pts = -1.0;
+    double audio_time_base = 0.0;
     bool first_frame = false;
+    Clock::time_point first_frame_start{};
+    const char* pending_frame = nullptr;
     bool suspended = false;
     // 保险票据：suspend 时扣下已经打开的 Demuxer（AVFormatContext + range 会话），
     // resume 时直接 seek 回原地续播，不必重走网络 open/find_stream_info。
@@ -109,36 +124,71 @@ struct Player::State {
         wall_start = std::chrono::steady_clock::time_point(
             std::chrono::steady_clock::now().time_since_epoch() - back_ns);
     }
-    void do_seek(double seconds) {
-        generation++;
-        demux.seek(seconds, generation);
-        decode.flush(generation);
+    // A seek lands on a keyframe. Decode its dependencies, but only queue
+    // video and audio at the requested time. A parked demuxer already sought.
+    void begin_seek(double seconds, bool advance = false) {
+        const int64_t minimum_pts = time_base > 0.0
+            ? static_cast<int64_t>((seconds - 0.02) / time_base) : INT64_MIN;
+        if (advance) decode.discard_before(minimum_pts);
+        else decode.flush(generation, minimum_pts);
+        last_audio_pts = -1.0;
+        audio_drop_to = audio_time_base > 0.0 ? seconds : -1.0;
         held_frames.clear();
+        retry_frame.reset();
+        present_blocked = {};
         if (audio_decoder) audio_decoder->flush_buffers();
-        if (audio_sink) audio_sink->reset_clock();
+        if (audio_sink) {
+            audio_sink->set_paused(true);
+            audio_sink->reset_clock();
+        }
         eof = false;
         decode_drain_sent = false;
         clock_base = seconds;
         wall_start = std::chrono::steady_clock::now();
         position = seconds;
-        seek_clock_pending = true;
         seek_in_flight = true;
-        seek_started = std::chrono::steady_clock::now();
-        waiting_for_keyframe = true;
+        seek_started = Clock::now();
+        waiting_since = seek_started;
+        failed = false;
+        waiting_for_keyframe = !advance;
     }
-    void set_paused(bool p) { if (audio_sink) audio_sink->set_paused(p); }
+    void do_seek(double seconds, bool reconnect = false) {
+        // A buffered seek starts a new decoder generation while the demux
+        // worker keeps appending to the same contiguous packet stream.
+        if (!reconnect && !failed && RangeReader::high_performance() && time_base > 0) {
+            // Never run through a drained decoder or discard audio already
+            // consumed past the target. Near EOF retain the final-frame fallback.
+            bool advance = !seek_in_flight && !eof && first_frame &&
+                seconds > position + 0.5 && seconds < duration - 0.25 &&
+                (!audio_decoder || (last_audio_pts >= 0 && seconds > last_audio_pts + 0.05));
+            auto mode = demux.seek_buffered(packet_generation, video_index,
+                (int64_t)(seconds / time_base), advance ? (int64_t)(position / time_base) : AV_NOPTS_VALUE);
+            if (mode != BufferedSeek::Miss) {
+                if (mode == BufferedSeek::Replay) ++generation;
+                begin_seek(seconds, mode == BufferedSeek::Advance);
+                return;
+            }
+        }
+        ++generation;
+        packet_generation = generation;
+        demux.seek(seconds, packet_generation, reconnect);
+        begin_seek(seconds);
+        // Give the demux worker up to 2 ms to feed this tick instead of waiting
+        // a full Windows timer interval to start decoding.
+        demux.wait_for_preroll();
+    }
+    void set_paused(bool p) { if (audio_sink) audio_sink->set_paused(p || seek_in_flight); }
     void set_volume(double v) { if (audio_sink) audio_sink->set_volume(v); }
 
-    std::string tick(bool paused) {
-        if (paused) return {};
-        if (!demux.error().empty()) return "demux: " + demux.error();
-        if (!decode.error().empty()) return "decode: " + decode.error();
+    void pump_packets(bool before_audio) {
         int packets_read = 0;
-        while (!eof && packets_read < 8) {
+        const bool fast_seek = seek_in_flight && RangeReader::high_performance();
+        const int packet_limit = fast_seek ? 192 : (seek_in_flight ? 64 : 8);
+        while (!eof && packets_read < packet_limit) {
             PacketItem item;
-            if (!demux.try_pop(item)) break;
+            if (!demux.try_pop(item, RangeReader::high_performance())) break;
             packets_read++;
-            if (item.generation() != generation) continue;
+            if (item.generation() != packet_generation) continue;
             int si = item.stream_index();
             if (si == video_index) {
                 if (waiting_for_keyframe) {
@@ -147,8 +197,29 @@ struct Player::State {
                     if (!item.is_keyframe() && el < 2.0) continue;
                     waiting_for_keyframe = false;
                 }
-                if (!decode.try_send(item)) { demux.requeue_front(std::move(item)); break; }
+                // Keep exact decoding near the target, including the final frame
+                // used when seeking all the way to the end.
+                const bool discard_nonref = fast_seek && position < duration - 0.25 &&
+                    time_base > 0 && item.pts() != AV_NOPTS_VALUE && item.pts() * time_base < position - 0.25;
+                // Deep queuing helps decode dependencies, but pumping another
+                // second of audio past the target prevents a following short seek.
+                bool preroll = seek_in_flight && (!fast_seek || item.pts() == AV_NOPTS_VALUE ||
+                    item.pts() * time_base <= position);
+                if (!decode.try_send(item, preroll, discard_nonref, generation)) {
+                    demux.requeue_front(std::move(item));
+                    break;
+                }
             } else if (si == audio_index && audio_decoder) {
+                if (audio_drop_to >= 0.0) {
+                    if (item.pts() != INT64_MIN && item.pts() * audio_time_base + 0.02 < audio_drop_to)
+                        continue;
+                    audio_drop_to = -1.0;
+                }
+                if (before_audio) {
+                    demux.requeue_front(std::move(item));
+                    break;
+                }
+                last_audio_pts = item.pts() == AV_NOPTS_VALUE ? -1.0 : item.pts() * audio_time_base;
                 bool full = audio_sink && audio_sink->buffered_seconds() > max_audio_seconds;
                 if (!full) {
                     try {
@@ -158,7 +229,19 @@ struct Player::State {
                 }
             }
         }
-        if (!eof && demux.is_closed_for(generation) && demux.is_empty()) {
+    }
+
+    std::string tick(bool paused) {
+        if (paused && !seek_in_flight) return {};
+        if (auto error = demux.error(); !error.empty()) return "demux: " + error;
+        if (!decode.error().empty()) return "decode: " + decode.error();
+        if (retry_frame) {
+            auto frame = std::move(*retry_frame);
+            retry_frame.reset();
+            return present(std::move(frame), paused);
+        }
+        pump_packets(false);
+        if (!eof && demux.is_closed_for(packet_generation) && demux.is_empty()) {
             if (!decode_drain_sent) decode_drain_sent = decode.drain();
             if (decode_drain_sent) {
                 if (audio_decoder) {
@@ -171,37 +254,78 @@ struct Player::State {
             }
         }
         int64_t pts = 0;
-        if (!decode.front_pts(generation, pts)) return {};
-        double frame_time = (double)pts * time_base;
-        if (seek_clock_pending) {
-            clock_base = frame_time;
-            wall_start = std::chrono::steady_clock::now();
-            position = frame_time;
-            seek_clock_pending = false;
-            seek_in_flight = false;
+        if (!decode.front_pts(generation, pts)) {
+            if (eof && decode.drained(generation)) {
+                if (seek_in_flight) return "seek: no decodable frame at target";
+                if (duration > position + 1.0) return "demux: premature end of stream";
+                return {};
+            }
+            if (waiting_since == Clock::time_point{}) waiting_since = Clock::now();
+            if (Clock::now() - waiting_since > std::chrono::seconds(5))
+                return "demux: timed out waiting for video";
+            return {};
         }
-        double mt = media_time();
-        if (frame_time > mt + 0.02) return {};
-        while (decode.front_pts(generation, pts)) {
-            if (mt - (double)pts * time_base <= 1.0) break;
-            DecodedFrame junk(nullptr, nullptr);
-            decode.try_pop(generation, junk);
+        if (!seek_in_flight) {
+            // Rebase after an underrun. Dropping everything behind the wall
+            // clock can starve presentation indefinitely on a slow connection.
+            if (waiting_since != Clock::time_point{} &&
+                Clock::now() - waiting_since > std::chrono::milliseconds(150)) {
+                clock_base = position;
+                wall_start = Clock::now();
+            }
+            waiting_since = {};
+            double mt = media_time();
+            if (pts * time_base > mt + 0.02) return {};
+            while (mt - pts * time_base > 1.0) {
+                DecodedFrame junk(nullptr, nullptr);
+                decode.try_pop(generation, junk);
+                if (!decode.front_pts(generation, pts)) {
+                    clock_base = position;
+                    wall_start = Clock::now();
+                    return {};
+                }
+            }
         }
-        if (!decode.front_pts(generation, pts)) return {};
         DecodedFrame frame(nullptr, nullptr);
         if (!decode.try_pop(generation, frame)) return {};
+        return present(std::move(frame), paused);
+    }
+
+    std::string present(DecodedFrame frame, bool paused) {
         auto tex = frame.d3d11_texture();
         if (!tex.ptr) return "decoded frame has no D3D11 texture";
+        auto render_start = pending_frame ? Clock::now() : Clock::time_point{};
         try {
-            renderer->render_no_wait(reinterpret_cast<ID3D11Texture2D*>(tex.ptr), (uint32_t)tex.slice);
+            if (!renderer->render_no_wait(reinterpret_cast<ID3D11Texture2D*>(tex.ptr), (uint32_t)tex.slice)) {
+                if (present_blocked == Clock::time_point{}) present_blocked = Clock::now();
+                if (Clock::now() - present_blocked > std::chrono::seconds(2))
+                    return "render: swap chain did not accept video";
+                // A busy swap chain may reject the only frame of a paused
+                // seek or the final frame. Keep that surface until submitted.
+                if (seek_in_flight || eof) retry_frame.emplace(std::move(frame));
+                return {};
+            }
+            present_blocked = {};
         } catch (const std::exception& e) {
-            // A renderer failure must not escape the tick (it used to freeze
-            // playback); report it and keep ticking.
             return std::string("render: ") + e.what();
         }
-        position = frame_time;
+        if (frame.pts() != INT64_MIN) position = frame.pts() * time_base;
+        if (seek_in_flight) {
+            clock_base = position;
+            wall_start = Clock::now();
+            seek_in_flight = false;
+            set_paused(paused);
+        }
+        waiting_since = {};
+        if (position >= clock_base + 2.0) retries = 0;
+        presented_pts = position;
         rendered_frames++;
         first_frame = true;
+        if (pending_frame) {
+            native_log("first-frame %s: render_submit=%.2fms total=%.2fms pts=%.3fs",
+                       pending_frame, ms_since(render_start), ms_since(first_frame_start), presented_pts);
+            pending_frame = nullptr;
+        }
         held_frames.push_back(std::move(frame));
         while (held_frames.size() > 4) held_frames.pop_front();
         return {};
@@ -227,10 +351,6 @@ bool Player::open(const std::string& path, const PlayerConfig& config, double vo
     }
     pending_seek_.reset(); pending_content_rect_.reset(); last_error_.clear();
     auto open_t0 = std::chrono::steady_clock::now();
-    auto ms_since = [](std::chrono::steady_clock::time_point t) {
-        return std::chrono::duration<double, std::milli>(
-                   std::chrono::steady_clock::now() - t).count();
-    };
     try {
         native_log("open stage=demux %.80s", path.c_str());
         auto demuxer = std::make_shared<Demuxer>(Demuxer::open(path));
@@ -259,7 +379,7 @@ bool Player::open(const std::string& path, const PlayerConfig& config, double vo
         auto renderer = D3d11Renderer::create_for_composition(*d3d11_, config.width, config.height,
                                                                v->width, v->height, dxfps);
         renderer.set_matrix_transform(config.scale_x, config.scale_y);
-        double t_renderer = ms_since(t_after_demux);
+        double t_renderer = ms_since(t_after_demux) - t_ctx;
         native_log("open stage=renderer-ok %.0fms %.80s", t_renderer, path.c_str());
         // Decoder on a CLONE sharing the same device + gate.
         auto t_before_decoder = std::chrono::steady_clock::now();
@@ -269,15 +389,19 @@ bool Player::open(const std::string& path, const PlayerConfig& config, double vo
         d3d_life.unlock();
 
         auto state = std::make_unique<State>();
+        state->first_frame_start = open_t0;
+        state->pending_frame = "cold";
         state->renderer = std::make_unique<D3d11Renderer>(std::move(renderer));
         state->video_index = v->index;
         state->audio_index = a ? a->index : -1;
         state->video_width = v->width; state->video_height = v->height;
         state->time_base = av_ratio(v->time_base);
+        state->audio_time_base = a ? av_ratio(a->time_base) : 0.0;
         state->duration = v->duration_seconds;
         state->max_audio_seconds = std::max(0.1, config.max_audio_seconds);
         state->wall_start = std::chrono::steady_clock::now();
 
+        auto audio_start = Clock::now();
         // Audio: decoder + sink (sink failure -> silent playback, matches rust).
         if (astream && !std::getenv("WDY_DIAG_NO_AUDIO")) {
             try { state->audio_decoder = std::make_unique<AudioDecoder>(AudioDecoder::create(astream)); }
@@ -287,6 +411,7 @@ bool Player::open(const std::string& path, const PlayerConfig& config, double vo
             try { state->audio_sink = AudioSink::create(48000, 2); state->audio_sink->set_volume(volume); }
             catch (...) { state->audio_sink.reset(); }
         }
+        double audio_ms = ms_since(audio_start);
         auto t_before_threads = std::chrono::steady_clock::now();
         state->demux = DemuxWorker::spawn(demuxer, config.max_packet_bytes, 32*1024*1024);
         state->demux_cancel = state->demux.cancel_handle();
@@ -304,9 +429,10 @@ bool Player::open(const std::string& path, const PlayerConfig& config, double vo
         apply_super_resolution();
         state_->set_paused(paused_);
         stats().sources_created.fetch_add(1);
-        native_log("open %.80s: demux=%.0fms ctx=%.0fms renderer=%.0fms decoder=%.0fms "
-                   "threads=%.0fms total=%.0fms",
-                   path.c_str(), t_demux, t_ctx, t_renderer, t_decoder,
+        double network_ms = demuxer->info().network_open_ms;
+        native_log("open: network_open=%.1fms demux=%.0fms ctx=%.0fms renderer=%.0fms decoder=%.0fms "
+                   "audio=%.0fms threads=%.0fms total=%.0fms",
+                   network_ms, t_demux - network_ms, t_ctx, t_renderer, t_decoder, audio_ms,
                    ms_since(t_before_threads), ms_since(open_t0));
         return true;
     } catch (const std::exception& e) {
@@ -352,8 +478,11 @@ bool Player::open_preload(const std::string& path, const PlayerConfig& config, d
     }
     pending_seek_.reset(); pending_content_rect_.reset(); last_error_.clear();
     paused_ = true;
+    auto start = Clock::now();
     try {
         auto demuxer = std::make_shared<Demuxer>(Demuxer::open(path));
+        double network_ms = demuxer->info().network_open_ms;
+        double demux_ms = ms_since(start) - network_ms;
         const StreamInfo* v = demuxer->info().video();
         if (!v) throw std::runtime_error("no video stream");
         const StreamInfo* a = demuxer->info().audio();
@@ -392,6 +521,9 @@ bool Player::open_preload(const std::string& path, const PlayerConfig& config, d
         const FfmpegApi& api = ff.api();
         AVPacket* pkt = api.av_packet_alloc();
         if (!pkt) throw std::runtime_error("av_packet_alloc returned null");
+        auto decode_start = Clock::now();
+        double read_decode_ms = 0.0;
+        double render_ms = 0.0;
         bool waiting_keyframe = true;
         ULONGLONG deadline = GetTickCount64() + kPreloadFirstFrameTimeoutMs;
         try {
@@ -441,8 +573,11 @@ bool Player::open_preload(const std::string& path, const PlayerConfig& config, d
                             DecodedFrame frame = pre->decoder->receive_frame();
                             auto tex = frame.d3d11_texture();
                             if (tex.ptr) {
-                                pre->renderer->render(reinterpret_cast<ID3D11Texture2D*>(tex.ptr),
-                                                      (uint32_t)tex.slice);
+                                auto render_start = Clock::now();
+                                read_decode_ms = ms_since(decode_start);
+                                if (!pre->renderer->render(reinterpret_cast<ID3D11Texture2D*>(tex.ptr),
+                                                           (uint32_t)tex.slice)) continue;
+                                render_ms = ms_since(render_start);
                                 pre->first_pts_seconds = (double)frame.pts() * pre->time_base;
                                 pre->has_frame = true;
                             }
@@ -479,8 +614,10 @@ bool Player::open_preload(const std::string& path, const PlayerConfig& config, d
             std::lock_guard<std::mutex> lock(cancel_mu_);
             preload_cancel_ = preload_->demuxer->cancel_handle();
         }
-        native_log("preload %.80s: mini=%d spool=%.1fMB handoff=%d first=%.2fs",
-                   path.c_str(), kPreloadMiniPoolSurfaces, spool_mb, handoff ? 1 : 0, first);
+        native_log("preload: mini=%d spool=%.1fMB handoff=%d first=%.2fs "
+                   "network_open=%.1fms demux=%.1fms read_decode=%.2fms render_submit=%.2fms total=%.2fms",
+                   kPreloadMiniPoolSurfaces, spool_mb, handoff ? 1 : 0, first,
+                   network_ms, demux_ms, read_decode_ms, render_ms, ms_since(start));
         return true;
     } catch (const std::exception& e) {
         last_error_ = e.what();
@@ -520,6 +657,7 @@ bool Player::promote(double volume) {
         state->video_width = preload_->video_width;
         state->video_height = preload_->video_height;
         state->time_base = preload_->time_base;
+        state->audio_time_base = astream ? av_ratio(astream->time_base) : 0.0;
         state->duration = preload_->duration;
         state->max_audio_seconds = std::max(0.1, config_.max_audio_seconds);
         state->wall_start = std::chrono::steady_clock::now();
@@ -565,6 +703,7 @@ void Player::suspend() {
     if (!state_ || state_->suspended) return;
     auto& s = *state_;
     s.position = std::max(0.0, position_seconds());
+    pending_seek_.reset();
     if (s.demux_cancel) s.demux_cancel->store(true);
     s.demux.stop();
     s.decode.stop();
@@ -580,6 +719,7 @@ void Player::suspend() {
     s.decode = DecodeWorker();
     if (s.renderer) s.renderer->release_input_views();
     s.held_frames.clear();
+    s.retry_frame.reset();
     s.audio_sink.reset();
     s.audio_decoder.reset();
     s.eof = false;
@@ -597,6 +737,7 @@ void Player::suspend() {
 bool Player::resume() {
     if (!state_ || !state_->suspended || path_.empty()) return false;
     auto& s = *state_;
+    auto resume_start = Clock::now();
     try {
         if (!d3d11_) {
             std::lock_guard<std::mutex> d3d(D3d11Context::lifecycle_mutex());
@@ -642,35 +783,21 @@ bool Player::resume() {
             try { s.audio_decoder = std::make_unique<AudioDecoder>(AudioDecoder::create(astream)); }
             catch (...) { s.audio_decoder.reset(); }
         }
-        if (s.audio_decoder) {
-            try { s.audio_sink = AudioSink::create(48000, 2); s.audio_sink->set_volume(volume_); }
-            catch (...) { s.audio_sink.reset(); }
-        }
         s.time_base = av_ratio(v->time_base);
+        s.audio_time_base = a ? av_ratio(a->time_base) : 0.0;
         s.video_width = v->width;
         s.video_height = v->height;
         s.duration = v->duration_seconds;
         if (from_ticket) {
             // demux 已经 seek 到位：以新 generation 直接起线程（skip_seek），
             // 解码从关键帧开始，tick 会补跳到 resume_pos。
-            s.generation = 1;
+            s.packet_generation = s.generation = 1;
             s.demux = DemuxWorker::spawn(demux_ptr, config_.max_packet_bytes,
                                          32 * 1024 * 1024, {}, s.generation);
             s.demux_cancel = s.demux.cancel_handle();
             s.decode = DecodeWorker::spawn(std::move(video_decoder),
                                            std::max((size_t)1, config_.max_video_frames));
-            s.decode.flush(s.generation);
-            s.held_frames.clear();
-            s.eof = false;
-            s.decode_drain_sent = false;
-            s.clock_base = resume_pos;
-            s.wall_start = std::chrono::steady_clock::now();
-            s.position = resume_pos;
-            s.seek_clock_pending = false;
-            s.seek_in_flight = true;
-            s.seek_started = std::chrono::steady_clock::now();
-            s.waiting_for_keyframe = true;
-            s.drop_to = resume_pos;
+            s.begin_seek(resume_pos);
         } else {
             s.demux = DemuxWorker::spawn(demux_ptr, config_.max_packet_bytes,
                                          32 * 1024 * 1024);
@@ -679,8 +806,18 @@ bool Player::resume() {
                                            std::max((size_t)1, config_.max_video_frames));
             s.generation = 0;
             s.do_seek(resume_pos);
-            s.position = resume_pos;
         }
+        // Feed keyframe preroll to the hardware while WASAPI opens.
+        if (from_ticket && s.audio_decoder) {
+            s.demux.wait_for_preroll();
+            s.pump_packets(true);
+        }
+        if (s.audio_decoder) {
+            try { s.audio_sink = AudioSink::create(48000, 2); s.audio_sink->set_volume(volume_); }
+            catch (...) { s.audio_sink.reset(); }
+        }
+        s.pending_frame = from_ticket ? "resume-ticket" : "resume-reopen";
+        s.first_frame_start = resume_start;
         s.suspended = false;
         suspended_ = false;
         paused_ = true;
@@ -699,7 +836,7 @@ bool Player::resume() {
     }
 }
 
-void Player::render_tick() {
+bool Player::render_tick() {
     struct TickGuard {
         Player* self;
         std::chrono::steady_clock::time_point t0;
@@ -708,26 +845,27 @@ void Player::render_tick() {
                                      std::chrono::steady_clock::now() - t0).count());
         }
     } tick_guard{this, std::chrono::steady_clock::now()};
-    if (!state_ || state_->suspended) return;
+    if (!state_ || state_->suspended) return true;
+    auto& s = *state_;
     if (pending_seek_) {
-        double el = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - pending_seek_at_).count();
-        bool settled = !state_->seek_in_flight || el > 2.0;
-        if (settled && el > 0.15) {
-            double target = *pending_seek_;
-            pending_seek_.reset();
-            state_->do_seek(target);
-            if (paused_) { // force a frame after a paused seek
-                auto before = state_->rendered_frames;
-                for (int i = 0; i < 8 && state_->rendered_frames == before; ++i) {
-                    state_->tick(false);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                }
-            }
-        }
+        s.retries = 0;
+        s.do_seek(*pending_seek_);
+        pending_seek_.reset();
     }
-    auto err = state_->tick(paused_);
-    if (!err.empty()) last_error_ = err;
+    if (s.failed) return false;
+    auto err = s.tick(paused_);
+    if (err.empty()) return true;
+    if (s.retries < 2 && (err.starts_with("demux:") || err.starts_with("seek:"))) {
+        ++s.retries;
+        native_log("reconnect attempt=%u position=%.3f reason=%s", s.retries, s.position, err.c_str());
+        s.do_seek(s.position, true);
+        return true;
+    }
+    s.failed = true;
+    s.seek_in_flight = false;
+    s.set_paused(true);
+    last_error_ = err;
+    return false;
 }
 
 void Player::record_tick_ms(double ms) {
@@ -759,17 +897,23 @@ void Player::resize(const PlayerConfig& c) {
 }
 void Player::seek(double seconds) {
     if (!state_ || state_->suspended) return;
-    pending_seek_ = seconds;
-    pending_seek_at_ = paused_ ? std::chrono::steady_clock::now() - std::chrono::seconds(1)
-                               : std::chrono::steady_clock::now();
-    state_->position = seconds;
+    if (state_->duration > 0.0) seconds = std::min(seconds, state_->duration);
+    pending_seek_ = std::max(0.0, seconds);
     last_error_.clear();
+}
+bool Player::is_seeking() const {
+    return pending_seek_.has_value() || (state_ && state_->seek_in_flight);
 }
 void Player::set_paused(bool p) {
     paused_ = p;
     if (state_ && !state_->suspended) {
+        if (!p && state_->failed && !pending_seek_) seek(state_->position);
         state_->set_paused(p);
-        if (p) state_->position = state_->media_time(); else state_->resume_wall_clock();
+        if (!is_seeking()) {
+            state_->waiting_since = {};
+            state_->present_blocked = {};
+            if (!p) state_->resume_wall_clock();
+        }
     }
 }
 void Player::set_volume(double v) { volume_ = v; if (state_ && !state_->suspended) state_->set_volume(v); }
@@ -806,13 +950,18 @@ int Player::video_height() const {
 double Player::position_seconds() const {
     if (preload_) return preload_->first_pts_seconds;
     if (!state_) return 0.0;
-    if (paused_ || state_->eof || state_->suspended) return state_->position;
-    return std::max(0.0, state_->media_time());
+    if (pending_seek_) return *pending_seek_;
+    // Only advance with frames actually submitted to the swap chain.
+    return std::max(0.0, state_->position);
 }
 double Player::duration_seconds() const {
     if (state_) return state_->duration;
     if (preload_) return preload_->duration;
     return 0.0;
+}
+uint64_t Player::last_presented(double& seconds) const {
+    seconds = state_ ? state_->presented_pts : 0.0;
+    return state_ ? state_->rendered_frames : 0;
 }
 bool Player::has_frame() const {
     if (preload_) return preload_->has_frame;

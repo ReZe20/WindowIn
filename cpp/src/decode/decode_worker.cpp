@@ -12,6 +12,13 @@ bool FrameQueue::push(uint64_t generation, DecodedFrame frame) {
     std::unique_lock<std::mutex> lk(mu_);
     cv_.wait(lk, [&]{ return state_.closed || state_.frames.size() < capacity_; });
     if (state_.closed) return false;
+    if (frame.pts() != INT64_MIN && frame.pts() < minimum_pts_) {
+        // A seek to duration can be later than the final video timestamp.
+        preroll_tail_ = Entry{generation, std::move(frame)};
+        return true;
+    }
+    preroll_tail_.reset();
+    minimum_pts_ = INT64_MIN;
     state_.frames.push_back(Entry{generation, std::move(frame)});
     cv_.notify_all();
     return true;
@@ -48,9 +55,29 @@ bool FrameQueue::front_pts(uint64_t generation, int64_t& out) {
     out = state_.frames.front().frame.pts();
     return true;
 }
+void FrameQueue::discard_before(int64_t minimum_pts) {
+    std::lock_guard<std::mutex> lk(mu_);
+    minimum_pts_ = minimum_pts;
+    while (!state_.frames.empty() && state_.frames.front().frame.pts() < minimum_pts)
+        state_.frames.pop_front();
+    cv_.notify_all();
+}
+void FrameQueue::finish(uint64_t generation) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!state_.closed && preroll_tail_ && preroll_tail_->generation == generation)
+        state_.frames.push_back(std::move(*preroll_tail_));
+    preroll_tail_.reset();
+    drained_generation_ = generation;
+}
+bool FrameQueue::drained(uint64_t generation) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return drained_generation_ == generation && state_.frames.empty();
+}
 void FrameQueue::clear() {
     std::lock_guard<std::mutex> lk(mu_);
     state_.frames.clear();
+    preroll_tail_.reset();
+    drained_generation_.reset();
     cv_.notify_all();
 }
 void FrameQueue::close() {
@@ -58,8 +85,9 @@ void FrameQueue::close() {
     state_.closed = true;
     cv_.notify_all();
 }
-void FrameQueue::reopen() {
+void FrameQueue::reopen(int64_t minimum_pts) {
     std::lock_guard<std::mutex> lk(mu_);
+    minimum_pts_ = minimum_pts;
     state_.closed = false;
     cv_.notify_all();
 }
@@ -114,21 +142,23 @@ static void run_decode(D3d11vaDecoder decoder,
             case DecodeCommand::Stop: goto done;
             case DecodeCommand::Flush:
                 generation = cmd.generation;
+                consecutive_failures = 0;
                 decoder.flush_buffers();
                 frames->clear();
-                frames->reopen();
+                frames->reopen(cmd.minimum_pts);
                 break;
             case DecodeCommand::Drain:
                 if (!drain_frames(decoder, *frames, generation, error_mu, err)) goto done;
+                frames->finish(generation);
                 break;
             case DecodeCommand::Packet: {
-                if (cmd.item.generation() != generation) break; // stale packet from old seek
+                if (cmd.generation != generation) break; // stale packet from old seek
                 // Tolerate a corrupt/undecodable packet: rust aborts the whole
                 // tick on one bad packet, freezing the picture forever (seen in
                 // the field: avcodec_send_packet -> AVERROR_INVALIDDATA). Skip
                 // and reset; only a long run of failures is fatal.
                 try {
-                    decoder.send_packet(cmd.item.packet());
+                    decoder.send_packet(cmd.item.packet(), cmd.discard_nonref);
                     consecutive_failures = 0;
                 } catch (const std::exception& e) {
                     if (++consecutive_failures >= 30) {
@@ -179,11 +209,13 @@ DecodeWorker& DecodeWorker::operator=(DecodeWorker&& o) noexcept {
     }
     return *this;
 }
-bool DecodeWorker::try_send(PacketItem& item) {
+bool DecodeWorker::try_send(PacketItem& item, bool preroll, bool discard_nonref, uint64_t decode_generation) {
     std::lock_guard<std::mutex> lk(commands_->mu);
-    if (commands_->q.size() >= 8 || commands_->closed) return false; // leave item intact
+    if (commands_->q.size() >= (preroll ? 32u : 8u) || commands_->closed) return false; // leave item intact
     DecodeCommand cmd;
     cmd.kind = DecodeCommand::Packet;
+    cmd.generation = decode_generation == UINT64_MAX ? item.generation() : decode_generation;
+    cmd.discard_nonref = discard_nonref;
     cmd.item = std::move(item); // consume item on success
     commands_->q.push_back(std::move(cmd));
     commands_->cv.notify_all();
@@ -193,12 +225,15 @@ std::string DecodeWorker::error() const {
     std::lock_guard<std::mutex> lk(*error_mu_);
     return *error_;
 }
-void DecodeWorker::flush(uint64_t generation) {
-    frames_->clear();
-    frames_->close();
+void DecodeWorker::flush(uint64_t generation, int64_t minimum_pts) {
     std::lock_guard<std::mutex> lk(commands_->mu);
+    frames_->close();
+    frames_->clear();
     if (!commands_->closed) {
+        // Retire queued packets and drains before the new seek generation.
+        commands_->q.clear();
         DecodeCommand cmd; cmd.kind = DecodeCommand::Flush; cmd.generation = generation;
+        cmd.minimum_pts = minimum_pts;
         commands_->q.push_back(std::move(cmd));
     }
     commands_->cv.notify_all();

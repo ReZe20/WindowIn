@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -43,6 +44,30 @@ int main() {
         auto reopened = wdy::BlockStore::open(root, 3 * wdy::BLOCK_SIZE, 2 * wdy::BLOCK_SIZE);
         EXPECT(reopened->used_bytes() == before, "used_bytes survives reopen");
         printf("reopened used=%llu\n", (unsigned long long)reopened->used_bytes());
+
+        // At equal priority a real playback hit protects the older object.
+        reopened->clear();
+        auto put_one = [&](const wdy::CacheKey& k) {
+            return reopened->put(k, one.size(), 0, one.data(), one.size(), {2, false});
+        };
+        wdy::CacheKey third{"vid3", "q", "o"}, fourth{"vid4", "q", "o"};
+        EXPECT(put_one(key) && put_one(key2) && put_one(third), "fill budget");
+        std::vector<uint8_t> bytes;
+        EXPECT(reopened->get(key, 0, bytes), "play older object");
+        EXPECT(put_one(fourth) && reopened->has(key, 0) && !reopened->has(key2, 0), "evict least recently read");
+        reopened->clear();
+        for (uint64_t block : { 8, 9, 1, 2 })
+            EXPECT(reopened->put(key, 10 * one.size(), block, one.data(), one.size(), {}), "seek across long video");
+        EXPECT(reopened->has(key, 1) && reopened->has(key, 2), "keep nearby blocks after rewind");
+        EXPECT(reopened->used_bytes() == 2 * one.size(), "per-video budget");
+        reopened.reset();
+        auto orphan = root / "range" / key.hash();
+        fs::remove(root / "range-index.txt");
+        std::ofstream(orphan / "3.part") << "incomplete";
+        fs::create_directories(root / "range" / "unrelated");
+        reopened = wdy::BlockStore::open(root);
+        EXPECT(!fs::exists(orphan) && reopened->used_bytes() == 0, "recover unindexed blocks");
+        EXPECT(fs::exists(root / "range" / "unrelated"), "leave unrelated directories alone");
 
         // pinned survives budget eviction.
         fs::remove_all(root);

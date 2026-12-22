@@ -10,6 +10,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -23,9 +24,12 @@ public:
     bool push(uint64_t generation, DecodedFrame frame); // blocks when full; false if closed
     bool try_pop(uint64_t generation, DecodedFrame& out);
     bool front_pts(uint64_t generation, int64_t& out);
+    void discard_before(int64_t minimum_pts);
+    void finish(uint64_t generation);
+    bool drained(uint64_t generation) const;
     void clear();
     void close();
-    void reopen();
+    void reopen(int64_t minimum_pts);
     bool is_empty() const;
 
 private:
@@ -35,17 +39,22 @@ private:
     std::condition_variable cv_;
     State state_;
     size_t capacity_;
+    int64_t minimum_pts_ = INT64_MIN;
+    std::optional<Entry> preroll_tail_;
+    std::optional<uint64_t> drained_generation_;
 };
 
 struct DecodeCommand {
     enum Kind { Packet, Flush, Drain, Stop } kind;
     uint64_t generation = 0;
+    int64_t minimum_pts = INT64_MIN;
     // For Packet commands only: ownership of the packet travels with the command.
     PacketItem item;
+    bool discard_nonref = false;
     DecodeCommand() : kind(Drain) {}
 };
 
-// Bounded (8) command channel shared between decode thread and owner.
+// Bounded command channel shared between decode thread and owner.
 struct DecodeCommandChannel {
     std::mutex mu;
     std::condition_variable cv;
@@ -66,13 +75,16 @@ public:
 
     // On success consumes `item` (leaves it empty); on a full/closed command
     // queue returns false and leaves `item` intact for demux requeue.
-    bool try_send(PacketItem& item);
+    bool try_send(PacketItem& item, bool preroll = false, bool discard_nonref = false,
+                  uint64_t decode_generation = UINT64_MAX);
     bool try_pop(uint64_t generation, DecodedFrame& out) { return frames_->try_pop(generation, out); }
     bool front_pts(uint64_t generation, int64_t& out) { return frames_->front_pts(generation, out); }
     bool is_empty() const { return frames_->is_empty(); }
     std::string error() const;
 
-    void flush(uint64_t generation);
+    void discard_before(int64_t minimum_pts) { frames_->discard_before(minimum_pts); }
+    void flush(uint64_t generation, int64_t minimum_pts = INT64_MIN);
+    bool drained(uint64_t generation) const { return frames_->drained(generation); }
     bool drain(); // false when command queue full (retry next tick)
     void stop();
 

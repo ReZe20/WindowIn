@@ -4,6 +4,8 @@
 // No window is created (composition swapchain); video-only clip -> no audio.
 #include <windows.h>
 #include <cstdio>
+#include <cmath>
+#include <algorithm>
 #include <chrono>
 #include <vector>
 #include <thread>
@@ -32,13 +34,16 @@ int main(int argc, char** argv) {
     auto has_frame = reinterpret_cast<int(*)(void*)>(GetProcAddress(dll,"wdy_player_has_frame"));
     auto is_paused = reinterpret_cast<int(*)(void*)>(GetProcAddress(dll,"wdy_player_is_paused"));
     auto set_paused = reinterpret_cast<void(*)(void*,int)>(GetProcAddress(dll,"wdy_player_set_paused"));
+    auto is_seeking = reinterpret_cast<int(*)(void*)>(GetProcAddress(dll,"wdy_player_is_seeking"));
+    auto presented = reinterpret_cast<uint64_t(*)(void*,double*)>(GetProcAddress(dll,"wdy_player_last_presented"));
+    auto performance = reinterpret_cast<void(*)(int)>(GetProcAddress(dll,"wdy_player_set_high_performance"));
     auto seek = reinterpret_cast<int(*)(void*,double)>(GetProcAddress(dll,"wdy_player_seek"));
     auto last_error = reinterpret_cast<size_t(*)(void*,char*,size_t)>(GetProcAddress(dll,"wdy_player_last_error"));
     auto stop = reinterpret_cast<void(*)(void*)>(GetProcAddress(dll,"wdy_player_stop"));
     auto b2lite = reinterpret_cast<int(*)(void*,unsigned,unsigned,const float*,size_t,const float*,size_t)>(GetProcAddress(dll,"wdy_player_set_b2lite_activity"));
     auto get_rect = reinterpret_cast<int(*)(void*,unsigned*,unsigned*,unsigned*,unsigned*)>(GetProcAddress(dll,"wdy_player_get_content_rect"));
     EXPECT(create&&destroy&&open_&&render&&position&&duration&&width&&has_frame&&is_paused&&set_paused&&seek&&last_error&&stop&&b2lite&&get_rect, "all E2E symbols resolve");
-    if (!create||!open_||!render) { FreeLibrary(dll); return 1; }
+    if (!create||!open_||!render||!is_seeking||!presented||!seek||!duration||!set_paused) { FreeLibrary(dll); return 1; }
 
     void* h = create();
     EXPECT(h != nullptr, "create handle");
@@ -82,19 +87,76 @@ int main(int argc, char** argv) {
     EXPECT(has_frame(h) == 1, "decoded at least one frame via C ABI");
     EXPECT(position(h) >= p0, "position did not go backwards");
 
-    // Seek to 1s.
-    rc = seek(h, 1.0);
-    EXPECT(rc == 0, "seek accepted");
-    for (int i = 0; i < 200; ++i) { render(h); std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
-    printf("after seek position=%.3f\n", position(h));
-    EXPECT(position(h) >= 0.5, "position advanced after seek");
-
+    // Check the first new video frame, not the optimistic position in the UI.
+    // A 14s / 30fps clip with 10s between keyframes exposes keyframe snap-back.
+    auto check_seek = [&](double target) {
+        double pts = 0;
+        auto before = presented(h, &pts);
+        auto start = std::chrono::steady_clock::now();
+        EXPECT(seek(h, target) == 0, "seek accepted");
+        EXPECT(is_seeking(h), "worker stays awake for pending seek");
+        EXPECT(std::abs(position(h) - target) < 0.05, "position reflects pending seek");
+        while (std::chrono::steady_clock::now() - start < std::chrono::seconds(3)) {
+            render(h);
+            if (presented(h, &pts) > before) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        printf("seek target=%.3f first_pts=%.3f elapsed=%lldms paused=%d\n",
+               target, pts, (long long)elapsed, is_paused(h));
+        EXPECT(!is_seeking(h), "seek settled after presentation");
+        EXPECT(presented(h, &pts) > before, "seek presents a new frame");
+        EXPECT(std::abs(pts - target) < 0.1, "first frame lands at seek target");
+    };
+    double forward = std::min(5.633, duration(h) * 0.75);
+    double back = std::max(0.0, forward - 5.0);
+    check_seek(forward);
+    check_seek(back);
+    EXPECT(performance, "high performance switch available");
+    if (performance) performance(1);
+    check_seek(forward);
+    check_seek(back);
     set_paused(h, 1);
+    check_seek(forward);
+    seek(h, 0);
+    render(h);
+    seek(h, forward);
+    render(h);
+    check_seek(back);
     EXPECT(is_paused(h) == 1, "paused flag set");
+    double frozen_pts = 0;
+    auto frozen_frame = presented(h, &frozen_pts);
     double pp = position(h);
     for (int i = 0; i < 20; ++i) { render(h); std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
     EXPECT(position(h) == pp, "position frozen while paused");
+    EXPECT(presented(h, &frozen_pts) == frozen_frame, "paused seek stops at one frame");
     set_paused(h, 0);
+    if (duration(h) > 22.0) {
+        for (double target : { 16.0, 1.0, duration(h) - 6.0, 16.0 }) {
+            double step = target > position(h) ? 5.0 : -5.0;
+            for (int key = 2; key > 0; --key) {
+                seek(h, target - step * key);
+                render(h);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            }
+            check_seek(target);
+            double pts = 0;
+            auto before = presented(h, &pts);
+            auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (pts < target + 0.3 && std::chrono::steady_clock::now() < until) {
+                EXPECT(render(h) == 0, "render after burst");
+                presented(h, &pts);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            EXPECT(presented(h, &pts) > before + 2 && pts >= target + 0.3,
+                   "multiple frames advance after burst");
+            EXPECT(std::abs(position(h) - pts) < 0.1, "progress follows submitted video");
+        }
+    }
+    check_seek(std::max(0.0, duration(h) - 0.25));
+    check_seek(duration(h));
+    check_seek(0.0);
     stop(h);
     destroy(h);
     FreeLibrary(dll);

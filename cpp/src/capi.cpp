@@ -4,6 +4,7 @@
 #include "player.h"
 #include "decode/d3d11_context.h"
 #include "cache/block_store.h"
+#include "demux/range_cache.h"
 #include "native_stats.h"
 
 #include <algorithm>
@@ -88,6 +89,11 @@ WDY_EXPORT void wdy_player_suspend(void* handle) {
     if (!handle) return;
     try { static_cast<WdyPlayer*>(handle)->player.suspend(); } catch (...) {}
 }
+// Probe the last submitted frame, independently of the wall clock and frozen swap chain.
+WDY_EXPORT uint64_t wdy_player_last_presented(void* handle, double* seconds) {
+    if (!handle || !seconds) return 0;
+    return static_cast<WdyPlayer*>(handle)->player.last_presented(*seconds);
+}
 WDY_EXPORT int wdy_player_resume(void* handle) {
     if (!handle) return -1;
     try { return static_cast<WdyPlayer*>(handle)->player.resume() ? 0 : -1; } catch (...) { return -1; }
@@ -117,7 +123,7 @@ WDY_EXPORT int wdy_player_get_swap_chain(void* handle, void** out) {
 }
 WDY_EXPORT int wdy_player_render(void* handle) {
     if (!handle) return -1;
-    try { static_cast<WdyPlayer*>(handle)->player.render_tick(); return 0; } catch (...) { return -1; }
+    try { return static_cast<WdyPlayer*>(handle)->player.render_tick() ? 0 : -1; } catch (...) { return -1; }
 }
 WDY_EXPORT int wdy_player_resize(void* handle, uint32_t width, uint32_t height, float sx, float sy) {
     if (!handle) return -1;
@@ -195,6 +201,9 @@ WDY_EXPORT double wdy_player_duration(void* handle) {
     if (!handle) return 0.0;
     try { return static_cast<WdyPlayer*>(handle)->player.duration_seconds(); } catch (...) { return 0.0; }
 }
+WDY_EXPORT int wdy_player_is_seeking(void* handle) {
+    return handle && static_cast<WdyPlayer*>(handle)->player.is_seeking() ? 1 : 0;
+}
 WDY_EXPORT int wdy_player_is_paused(void* handle) {
     if (!handle) return 1;
     try { return static_cast<WdyPlayer*>(handle)->player.is_paused() ? 1 : 0; } catch (...) { return 1; }
@@ -217,9 +226,24 @@ WDY_EXPORT size_t wdy_player_last_error(void* handle, char* buffer, size_t len) 
     buffer[copy] = 0;
     return needed;
 }
+WDY_EXPORT void wdy_player_set_high_performance(int enabled) {
+    wdy::RangeReader::set_high_performance(enabled != 0);
+}
+WDY_EXPORT void wdy_player_cache_set_enabled(int enabled) {
+    wdy::BlockStore::set_enabled(enabled != 0);
+}
+WDY_EXPORT int wdy_player_cache_clear() {
+    try {
+        auto* store = wdy::BlockStore::shared();
+        if (!store) return -1;
+        store->clear();
+        return 0;
+    } catch (...) { return -1; }
+}
 WDY_EXPORT int wdy_player_cache_put(const char* vid, const char* qk, const char* oid,
         uint64_t total, uint64_t block, const uint8_t* data, size_t dlen, uint8_t prio, int pinned) {
     if (!vid || !qk || !oid || !data) return -2;
+    if (!wdy::BlockStore::enabled()) return -1;
     try {
         wdy::BlockStore* store = wdy::BlockStore::shared();
         if (!store) return -4;
@@ -228,7 +252,7 @@ WDY_EXPORT int wdy_player_cache_put(const char* vid, const char* qk, const char*
     } catch (...) { return -1; }
 }
 WDY_EXPORT int wdy_player_cache_has(const char* vid, const char* qk, const char* oid, uint64_t block) {
-    if (!vid || !qk || !oid) return 0;
+    if (!vid || !qk || !oid || !wdy::BlockStore::enabled()) return 0;
     try {
         wdy::BlockStore* store = wdy::BlockStore::shared();
         if (!store) return 0;
@@ -236,6 +260,7 @@ WDY_EXPORT int wdy_player_cache_has(const char* vid, const char* qk, const char*
     } catch (...) { return 0; }
 }
 WDY_EXPORT uint64_t wdy_player_cache_used_bytes() {
+    if (!wdy::BlockStore::enabled()) return 0;
     try { wdy::BlockStore* s = wdy::BlockStore::shared(); return s ? s->used_bytes() : 0; }
     catch (...) { return 0; }
 }

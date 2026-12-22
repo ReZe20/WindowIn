@@ -187,6 +187,9 @@ void Nv12ShaderPipeline::render(ID3D11DeviceContext* context, ID3D11RenderTarget
     context->PSSetConstantBuffers(0, 1, crop_buffer_.GetAddressOf());
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->Draw(3, 0);
+    // A plane view pins the entire decoder array on the shared context, even after Stop.
+    ID3D11ShaderResourceView* none[2] = {};
+    context->PSSetShaderResources(0, 2, none);
 }
 
 } // namespace wdy

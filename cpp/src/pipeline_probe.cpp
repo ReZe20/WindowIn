@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <memory>
 #include <thread>
 
 int main(int argc, char** argv) {
@@ -12,8 +13,8 @@ int main(int argc, char** argv) {
     int fails = 0;
 #define EXPECT(c, m) do { if (!(c)) { std::printf("  FAIL: %s\n", m); ++fails; } } while (0)
     try {
-        auto demuxer = wdy::Demuxer::open(argv[1]);
-        const wdy::StreamInfo* v = demuxer.info().video();
+        auto demuxer = std::make_shared<wdy::Demuxer>(wdy::Demuxer::open(argv[1]));
+        const wdy::StreamInfo* v = demuxer->info().video();
         EXPECT(v != nullptr, "video stream");
         int video_index = v ? v->index : -1;
 
@@ -21,8 +22,8 @@ int main(int argc, char** argv) {
         // D3D11 device from the same AVStream pointer (owned by demuxer, moved).
         // We must find the AVStream BEFORE moving the demuxer in.
         AVStream* avstream = nullptr;
-        for (unsigned i = 0; i < demuxer.context()->nb_streams; ++i) {
-            AVStream* s = demuxer.context()->streams[i];
+        for (unsigned i = 0; i < demuxer->context()->nb_streams; ++i) {
+            AVStream* s = demuxer->context()->streams[i];
             if (s && s->index == video_index) { avstream = s; break; }
         }
         EXPECT(avstream != nullptr, "raw AVStream");
@@ -30,7 +31,7 @@ int main(int argc, char** argv) {
 
         auto d3d11 = wdy::D3d11Context::create();
         auto decoder = wdy::D3d11vaDecoder::create(avstream, std::move(d3d11));
-        auto dw = wdy::DemuxWorker::spawn(std::make_shared<wdy::Demuxer>(std::move(demuxer)), 64*1024, 8*1024*1024);
+        auto dw = wdy::DemuxWorker::spawn(std::move(demuxer), 64*1024, 8*1024*1024);
         auto decw = wdy::DecodeWorker::spawn(std::move(decoder), 8);
 
         uint64_t generation = 0;

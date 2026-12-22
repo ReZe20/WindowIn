@@ -1,10 +1,11 @@
 // Read-through range cache (C++ port of rust demux/range_cache.rs).
 // Demux network reads go through a custom AVIOContext whose read/seek call
-// into RangeReader: block hits are served from BlockStore on disk, misses pull
-// one whole block from the network, publish it, then serve the caller's slice.
+// into RangeReader. Low-latency reads serve slices while a block fills.
 // Only complete blocks are ever cached.
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -24,6 +25,9 @@ bool cache_key_from_url(const std::string& url, CacheKey& out);
 
 class RangeReader {
 public:
+    static void set_high_performance(bool enabled) { high_performance_ = enabled; }
+    static bool high_performance() { return high_performance_.load(); }
+
     struct Stats {
         uint64_t disk_hits = 0;
         uint64_t misses = 0;
@@ -54,9 +58,18 @@ private:
     uint64_t network_pos_ = 0;
     bool network_pos_known_ = false;
     Stats stats_;
-    // Reusable read scratch: BlockStore::get fills a whole block (<=1MB);
-    // a fresh vector per FFmpeg read call churned big allocations per open.
-    std::vector<uint8_t> scratch_;
+    // A non-aligned seek can leave a hole before the downloaded data.
+    // Only [begin,end) is readable, even when the allocation is reused.
+    struct Window {
+        uint64_t block = UINT64_MAX;
+        size_t begin = 0;
+        size_t end = 0;
+        std::vector<uint8_t> bytes;
+    };
+    inline static std::atomic<bool> high_performance_{false};
+    uint64_t scratch_epoch_ = 0;
+    std::array<Window, 4> windows_{}; // normal mode only allocates the first
+    bool streaming_ = false;
 };
 
 // Builds the read-through AVIO for `network` (an avio_open2 context still owned

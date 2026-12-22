@@ -52,13 +52,14 @@ int main(int argc, char** argv) {
     auto render = reinterpret_cast<int(*)(void*)>(GetProcAddress(dll, "wdy_player_render"));
     auto has_frame = reinterpret_cast<int(*)(void*)>(GetProcAddress(dll, "wdy_player_has_frame"));
     auto set_paused = reinterpret_cast<void(*)(void*, int)>(GetProcAddress(dll, "wdy_player_set_paused"));
+    auto presented = reinterpret_cast<uint64_t(*)(void*, double*)>(GetProcAddress(dll, "wdy_player_last_presented"));
     auto position = reinterpret_cast<double(*)(void*)>(GetProcAddress(dll, "wdy_player_position"));
     auto duration = reinterpret_cast<double(*)(void*)>(GetProcAddress(dll, "wdy_player_duration"));
     auto stop = reinterpret_cast<void(*)(void*)>(GetProcAddress(dll, "wdy_player_stop"));
     auto last_error = reinterpret_cast<int(*)(void*, char*, size_t)>(GetProcAddress(dll, "wdy_player_last_error"));
     auto stats = reinterpret_cast<int(*)(char*, int)>(GetProcAddress(dll, "wdy_player_stats"));
     if (!create || !destroy || !open_preload || !promote || !can_promote || !suspend || !resume ||
-        !is_suspended || !render || !has_frame || !set_paused || !position || !stop || !stats) {
+        !presented || !is_suspended || !render || !has_frame || !set_paused || !position || !stop || !stats) {
         std::printf("missing exports\n"); return 1;
     }
 
@@ -90,7 +91,7 @@ int main(int argc, char** argv) {
     snap("preloaded");
 
     t0 = now();
-    rc = promote(hp, 100.0);
+    rc = promote(hp, 0.0);
     std::printf("promote rc=%d in %lldms has_frame=%d\n", rc, ms_since(t0), has_frame(hp));
     if (rc != 0) {
         last_error(hp, err, sizeof(err));
@@ -127,22 +128,30 @@ int main(int argc, char** argv) {
     render(hp);
     snap("suspended");
 
+    double pts = 0;
+    auto previous = presented(hp, &pts);
     auto r0 = now();
     rc = resume(hp);
-    double resume_ms = ms_since(r0);
+    auto resume_ms = ms_since(r0);
     set_paused(hp, 0);
-    std::printf("resume rc=%d is_suspended=%d is_paused=%d took=%.0fms\n", rc, is_suspended(hp), is_paused_fn ? is_paused_fn(hp) : -1, resume_ms);
+    std::printf("resume rc=%d is_suspended=%d is_paused=%d took=%lldms\n", rc, is_suspended(hp), is_paused_fn ? is_paused_fn(hp) : -1, resume_ms);
     t0 = now();
     double pos_after = position(hp);
-    double first_advance_ms = -1.0;
+    long long first_present_ms = -1;
+    double first_pts = -1.0;
     while (ms_since(t0) < 1500) {
         render(hp);
-        if (first_advance_ms < 0.0 && position(hp) > pos_after + 0.01) first_advance_ms = ms_since(t0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        if (presented(hp, &pts) > previous) {
+            first_present_ms = ms_since(r0);
+            first_pts = pts;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    std::printf("after resume: pos %.2f -> %.2f · first_advance=%.0fms\n", pos_after, position(hp), first_advance_ms);
+    std::printf("after resume: target=%.3f first_pts=%.3f resume_to_frame=%lldms\n",
+        pos_after, first_pts, first_present_ms);
     {
-        char err[512] = {0};
+        err[0] = 0;
         last_error(hp, err, sizeof(err));
         std::printf("last_error=[%s]\n", err);
     }
@@ -152,5 +161,5 @@ int main(int argc, char** argv) {
     destroy(hp);
     snap("destroyed");
     FreeLibrary(dll);
-    return rc == 0 ? 0 : 3;
+    return rc == 0 && first_present_ms >= 0 && first_pts + 0.05 >= pos_after ? 0 : 3;
 }

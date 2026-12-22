@@ -117,6 +117,11 @@ int main() {
             std::printf("red -> BGRA(%d,%d,%d,%d)\n", px[0],px[1],px[2],px[3]);
             EXPECT(px[2] > 180 && px[0] < 80 && px[1] < 80, "red channel dominant");
         }
+        for (UINT slot = 0; slot < 2; ++slot) {
+            ComPtr<ID3D11ShaderResourceView> bound;
+            dc->PSGetShaderResources(slot, 1, &bound);
+            EXPECT(!bound, "shared context released the NV12 plane after drawing");
+        }
     } catch (const std::exception& e) {
         std::printf("EXCEPTION: %s\n", e.what()); ++fails;
     }

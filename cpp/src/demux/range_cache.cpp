@@ -40,7 +40,8 @@ bool query_value(const std::string& url, const char* name, std::string& out) {
 
 int range_read_cb(void* opaque, uint8_t* buf, int size) {
     if (!opaque || !buf || size <= 0) return -1;
-    return static_cast<RangeReader*>(opaque)->read_into(buf, size);
+    int n = static_cast<RangeReader*>(opaque)->read_into(buf, size);
+    return n == 0 ? AVERROR_EOF : n;
 }
 
 int64_t range_seek_cb(void* opaque, int64_t offset, int whence) {
@@ -105,7 +106,7 @@ int64_t RangeReader::seek(int64_t offset, int whence) {
 void RangeReader::network_seek_to(uint64_t target) {
     if (network_pos_known_ && network_pos_ == target) return;
     int64_t r = api_.avio_seek(network_, (int64_t)target, 0);
-    if (r < 0) {
+    if (r != (int64_t)target) {
         network_pos_known_ = false;
         return;
     }
@@ -153,32 +154,73 @@ int RangeReader::read_into(uint8_t* buf, int size) {
     size_t want = std::min((size_t)size, (size_t)(block_len - offset));
     if (want == 0) return 0;
 
-    std::vector<uint8_t>& bytes = scratch_;
-    if (store_ && store_->get(key_, block, bytes) && bytes.size() >= offset + want) {
-        std::memcpy(buf, bytes.data() + offset, want);
-        pos_ += want;
-        stats_.disk_hits++;
-        stats_.disk_bytes += want;
-        return (int)want;
+    const bool enabled = BlockStore::enabled();
+    const bool streaming = enabled && high_performance_.load();
+    const uint64_t epoch = store_ ? store_->epoch() : 0;
+    if (scratch_epoch_ != epoch || streaming_ != streaming) {
+        windows_ = {};
+        scratch_epoch_ = epoch;
+        streaming_ = streaming;
+    }
+    if (!enabled) return read_network_direct(buf, (int)want);
+
+    auto& current = windows_.front();
+    if (streaming && current.block != block) {
+        // Completed blocks are already on disk. Keep the last three partial
+        // ranges, especially keyframes fetched from the middle of a block.
+        auto hit = std::find_if(windows_.begin() + 1, windows_.end(),
+                                [block](const Window& w) { return w.block == block; });
+        if (hit != windows_.end()) {
+            std::swap(current, *hit);
+        } else if (current.begin || current.end < current.bytes.size()) {
+            std::rotate(windows_.begin(), windows_.end() - 1, windows_.end());
+        }
+    }
+    if (current.block != block) {
+        current.block = UINT64_MAX;
+        current.begin = current.end = 0;
+        if (store_ && store_->get(key_, block, current.bytes) && current.bytes.size() == block_len) {
+            stats_.disk_hits++;
+            stats_.disk_bytes += block_len;
+            current.end = block_len;
+        } else {
+            stats_.misses++;
+            if (streaming) {
+                current.bytes.reserve(BLOCK_SIZE);
+                current.bytes.resize((size_t)block_len);
+            } else {
+                if (!fill_block(block, current.bytes)) return read_network_direct(buf, (int)want);
+                stats_.network_bytes += block_len;
+                current.end = block_len;
+                if (store_) store_->put(key_, total_, block, current.bytes.data(), block_len, EntryHint{2, false}, epoch);
+            }
+        }
+        current.block = block;
     }
 
-    stats_.misses++;
-    if (fill_block(block, bytes)) {
-        // A failed put only means the next read misses again; the data in hand
-        // is still good, so always hand it to FFmpeg.
-        if (store_) store_->put(key_, total_, block, bytes.data(), bytes.size(), EntryHint{2, false});
-        std::memcpy(buf, bytes.data() + offset, want);
-        pos_ += want;
-        stats_.network_bytes += bytes.size();
-        return (int)want;
+    if (offset < current.begin || offset >= current.end) {
+        // Return to the demux loop after one AVIO request so a new seek
+        // doesn't wait behind a 1 MiB transfer for the old position.
+        constexpr size_t max_read = 32 * 1024;
+        int n = read_network_direct(buf, (int)std::min(want, max_read));
+        if (n <= 0) return n;
+        if (offset != current.end) current.begin = offset;
+        current.end = offset + n;
+        std::memcpy(current.bytes.data() + offset, buf, n);
+        if (store_ && current.begin == 0 && current.end == block_len)
+            store_->put(key_, total_, block, current.bytes.data(), block_len, EntryHint{2, false}, epoch);
+        return n;
     }
-    return read_network_direct(buf, (int)want);
+    want = std::min(want, current.end - offset);
+    std::memcpy(buf, current.bytes.data() + offset, want);
+    pos_ += want;
+    return (int)want;
 }
 
 AVIOContext* create_range_avio(const std::string& url, AVIOContext* network,
                                const FfmpegApi& api, RangeReader*& out_reader) {
     out_reader = nullptr;
-    if (std::getenv("WDY_DIAG_NO_RANGE")) return nullptr;
+    if (!BlockStore::enabled() || std::getenv("WDY_DIAG_NO_RANGE")) return nullptr;
     BlockStore* store = BlockStore::shared();
     if (!store) return nullptr;
     CacheKey key;
@@ -200,8 +242,6 @@ AVIOContext* create_range_avio(const std::string& url, AVIOContext* network,
         delete reader;
         return nullptr;
     }
-    std::fprintf(stderr, "range-cache: enabled total=%lld url=%.120s\n",
-                 (long long)size, url.c_str());
     out_reader = reader;
     return ctx;
 }

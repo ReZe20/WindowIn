@@ -12,13 +12,10 @@ namespace {
 std::mutex g_mu;
 
 const char* log_path() {
-    static std::string path;
-    static bool resolved = false;
-    if (!resolved) {
-        resolved = true;
+    static const std::string path = [] {
         const char* local = std::getenv("LOCALAPPDATA");
-        if (local && *local) path = std::string(local) + "\\WinDouYin\\native.log";
-    }
+        return local && *local ? std::string(local) + "\\WinDouYin\\native.log" : std::string{};
+    }();
     return path.empty() ? nullptr : path.c_str();
 }
 } // namespace

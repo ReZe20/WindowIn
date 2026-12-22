@@ -50,7 +50,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "startupicon"; Description: "{cm:StartupShortcut}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PublishDir}\*"; Excludes: "guard-materials.json*,im-db.key,ticket-guard.json*,mint-jar.json*,anon.empty.json,webprobe.cookies.json*,feed_seen*,feed_unplayed*,search_history*,comment_votes*,settings.json.*,*.log.prev,webview2-login*,mintjar-profile,profiles,settings.json,settings-presets.json,accounts.json*,session.cookies.json*,mcp-access.json,policy.json,usage.json,usage.*.json*,nav-request.json*,crop-cache*.json*,*.config.json,*.token.txt,preview-cache,*.log,*.db,*.db-*,*.sqlite,*.sqlite-*,WebView2,*.WebView2,video-cache*,comment-disk,danmaku-disk,mcp\enroll"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\.public\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 ; LGPL 部件声明随包落盘：FFmpeg 是 LGPL 构建，条款全文与对应源码出处必须能离线读到
 Source: "..\WinDouYin.Mpv\native\licenses\LGPL-2.1.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion

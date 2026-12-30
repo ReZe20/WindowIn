@@ -1,7 +1,7 @@
 // Minimal append-only native diagnostics log.
 // The C# host writes mf.log; C++ stderr only reaches the VS debug console, so
 // state that the port needs to be verifiable post-hoc (SR attach results,
-// scale direction per video) goes to %LOCALAPPDATA%\WinDouYin\native.log.
+// scale direction per video) goes to %LOCALAPPDATA%\WindowIn\native.log.
 #pragma once
 
 namespace wdy {

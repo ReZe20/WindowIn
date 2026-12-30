@@ -5,7 +5,7 @@
 
 | 资产 | 来源 | 校验 |
 |---|---|---|
-| `WinDouYin-<版本>-setup-x64.exe` | `installer\output\` | 发布前 `sha256sum` 记进发布说明 |
+| `WindowIn-<版本>-setup-x64.exe` | `installer\output\` | 发布前 `sha256sum` 记进发布说明 |
 | `ffmpeg_8.1.2.orig.tar.xz` | 缓存的副本（见下） | `464beb5e7bf0c311e68b45ae2f04e9cc2af88851abb4082231742a74d97b524c` |
 
 ## 源码 tarball 的本地副本
@@ -28,7 +28,7 @@
 
 ## 注意
 
-- NOTICE 的首选链接是公开仓 `ReZe20/WinDouYin` 的 releases，不是私有开发仓；
+- NOTICE 的首选链接是公开仓 `ReZe20/WindowIn` 的 releases，不是私有开发仓；
   安装包面向公众，源码也必须放在公众能到的地方。
 - 这一步只是「同站提供源码」；若以后安装包大量从网盘/群等非 GitHub 渠道分发，
   再考虑把 tarball 直接塞进安装包（体积约 41.7 MiB → 53 MiB）。

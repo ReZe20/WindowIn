@@ -313,7 +313,7 @@ BlockStore* BlockStore::shared() {
         // format; sharing the tree let each side evict/overwrite blocks the
         // other side still pointed at, which corrupted scan reads
         // (AVERROR_INVALIDDATA / "Invalid NAL unit size").
-        fs::path root = fs::path(local) / "WinDouYin" / "video-cache-native" / "cpp";
+        fs::path root = fs::path(local) / "WindowIn" / "video-cache-native" / "cpp";
         try { shared_store = open(root); } catch (...) { return nullptr; }
     }
     return shared_store.get();

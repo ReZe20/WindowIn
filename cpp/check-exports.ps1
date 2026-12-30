@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$bindings = Get-Content -Raw -Encoding UTF8 "$PSScriptRoot/../WinDouYin/Controls/NativePlayer.cs"
+$bindings = Get-Content -Raw -Encoding UTF8 "$PSScriptRoot/../WindowIn/Controls/NativePlayer.cs"
 $required = [regex]::Matches($bindings, '\bextern\s+\w+\s+(wdy_\w+)\s*\(')
 $exports = dumpbin.exe /nologo /exports "$PSScriptRoot/build/windouyin_player.dll"
 if ($LASTEXITCODE -ne 0 -or !$required.Count) { throw 'Unable to inspect native player ABI' }

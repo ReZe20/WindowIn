@@ -14,7 +14,7 @@ std::mutex g_mu;
 const char* log_path() {
     static const std::string path = [] {
         const char* local = std::getenv("LOCALAPPDATA");
-        return local && *local ? std::string(local) + "\\WinDouYin\\native.log" : std::string{};
+        return local && *local ? std::string(local) + "\\WindowIn\\native.log" : std::string{};
     }();
     return path.empty() ? nullptr : path.c_str();
 }

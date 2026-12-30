@@ -1,8 +1,8 @@
-WinDouYin — 第三方组件声明 / Third-Party Notices
+WindowIn — 第三方组件声明 / Third-Party Notices
 =================================================
 
 本文件随安装包分发。逐文件版本、来源与 SHA-256 的机器可读清单见
-WinDouYin.Mpv 包内 build/manifest.json；LGPL-2.1 完整条款见同目录 LGPL-2.1.txt。
+WindowIn.Mpv 包内 build/manifest.json；LGPL-2.1 完整条款见同目录 LGPL-2.1.txt。
 
 1. FFmpeg 8.1.2（LGPL-2.1-or-later）
 ------------------------------------
@@ -16,7 +16,7 @@ WinDouYin.Mpv 包内 build/manifest.json；LGPL-2.1 完整条款见同目录 LGP
 见 build/manifest.json）：
 
   ● 首选 —— 与本安装包同一 GitHub Release 页面的源码资产：
-    https://github.com/ReZe20/WinDouYin/releases
+    https://github.com/ReZe20/WindowIn/releases
     （进入你正在下载的这个版本，下载其中的 ffmpeg_8.1.2.orig.tar.xz）
 
   ● 备选 —— Debian pool 上游原文件（同样的源码，同一份哈希）：

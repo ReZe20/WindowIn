@@ -1,5 +1,5 @@
 // Range block store (C++ port of rust cache/block_store.rs, core subset).
-// 1 MiB blocks under %LOCALAPPDATA%\WinDouYin\video-cache-native.
+// 1 MiB blocks under %LOCALAPPDATA%\WindowIn\video-cache-native.
 // Index is a simple line format (C++ build; not byte-compatible with the
 // Rust serde_json index -- a Rust<->C++ switch just rebuilds the index).
 #pragma once

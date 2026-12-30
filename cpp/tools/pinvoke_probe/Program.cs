@@ -1,7 +1,7 @@
 // L1b probe: real C# P/Invoke marshalling acceptance for windouyin_player.dll.
 //
 // The declarations below are copied verbatim from the host wrapper
-// (WinDouYin/Controls/NativePlayer.cs, NativePlayerApi). Calling through the
+// (WindowIn/Controls/NativePlayer.cs, NativePlayerApi). Calling through the
 // same DllImport signatures proves what the C++ probes can not: string (UTF-8),
 // array, out-parameter, size_t and float/double marshalling across the ABI.
 //
@@ -198,7 +198,7 @@ internal static class Program
 
     private static string? FindFfmpegDir(string repoRoot)
     {
-        // 2026-12-16 起 FFmpeg 运行时在 <repo>/native/ffmpeg/win-x64（不再跟随 WinDouYin.Mpv 包）
+        // 2026-12-16 起 FFmpeg 运行时在 <repo>/native/ffmpeg/win-x64（不再跟随 WindowIn.Mpv 包）
         string bundled = Path.Combine(repoRoot, "native", "ffmpeg", "win-x64");
         if (Directory.Exists(bundled) && File.Exists(Path.Combine(bundled, "avcodec-62.dll")))
         {

@@ -1,2 +1,5 @@
 # CMake/Ninja build output for the C++ player port (never commit artifacts).
 build/
+!build/
+build/*
+!build/windouyin_player.dll

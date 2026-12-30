@@ -410,7 +410,7 @@
   </Target>
 
   <Target Name="BuildCppPlayer" BeforeTargets="PrepareForBuild"
-          Condition="'$(UseCppPlayer)' == 'true' and '$(DesignTimeBuild)' != 'true'">
+          Condition="'$(UseCppPlayer)' == 'true' and '$(DesignTimeBuild)' != 'true' and !Exists('$(MSBuildProjectDirectory)\..\cpp\build\windouyin_player.dll')">
     <Exec WorkingDirectory="$(MSBuildProjectDirectory)\..\cpp"
           Command=".\build.bat --target windouyin_player" />
   </Target>

@@ -12,7 +12,7 @@
 
 文件名与哈希已核对，副本在：
 
-`C:\Users\lijun\AppData\Local\hermes\cache\scratch\ffmpeg_8.1.2.orig.tar.xz`
+（本机 ffmpeg 源码包路径已脱敏）
 
 （11,710,924 B，SHA-256 与上表一致；scratch 会按 24 小时清理，长期留用请
 复制到本目录或 release 草稿里。）

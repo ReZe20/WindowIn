@@ -7,7 +7,7 @@ using WindowIn.ViewModels;
 namespace WindowIn.Models;
 
 /// <summary>向导「登录账号」页的插件行：不选中、可拖动排序；右侧「添加账号」按钮或已登录账号头像。</summary>
-public sealed class LoginPluginItem : INotifyPropertyChanged
+public sealed partial class LoginPluginItem : INotifyPropertyChanged
 {
     private string _id = "";
     private string _name = "";

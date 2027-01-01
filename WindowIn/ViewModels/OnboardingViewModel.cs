@@ -26,7 +26,7 @@ public enum OnboardingStep
 /// 首次使用向导的视图模型。只投影/写入现有的 AppSettingsViewModel 和 LoginViewModel，
 /// 不另建配置账本；向导自己的步骤与播放预设选择只在本次窗口生命周期内保留。
 /// </summary>
-public sealed class OnboardingViewModel : ObservableObject, IDisposable
+public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
 {
     public const int TotalSteps = 7;
 

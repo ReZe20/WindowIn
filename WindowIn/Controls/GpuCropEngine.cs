@@ -4,7 +4,7 @@ using System;
 namespace WindowIn.Controls
 {
     /// <summary>Uno/Linux 档没有 D3D11，presenter GPU 裁剪只保留空实现。</summary>
-    internal sealed class GpuCropEngine : IDisposable
+    internal sealed partial class GpuCropEngine : IDisposable
     {
         public GpuCropEngine(object device, object context) { }
         public bool Enabled => false;
@@ -32,7 +32,7 @@ namespace WindowIn.Controls;
 /// copying the frame to the swap-chain back buffer. No video pixels are read
 /// back to CPU; only the 16-byte stats texel may be mapped when state changes.
 /// </summary>
-internal sealed class GpuCropEngine : IDisposable
+internal sealed partial class GpuCropEngine : IDisposable
 {
     private const string StatsHlsl = """
         Texture2D<float4> Src : register(t0);

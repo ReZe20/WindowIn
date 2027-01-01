@@ -27,5 +27,5 @@
 
 ## 4. 插件与插件仓
 
-- 取数后端插件（`WinDouYin.Douyin`）在独立私有仓 `windouyin` 维护，可单独授权与分发；它的 Release 约定见 `windouyin` 仓文档。
+- 取数后端插件（`WinDouYin.Douyin`）在独立私有仓 [`WinDouYin/windouyin`](https://github.com/WinDouYin/windouyin) 维护，可单独授权与分发；它的 Release 约定见 `windouyin` 仓文档。
 - 插件作者可自带取数实现，按 `WindowIn.Plugin/README.md` 的 `plugin.json` 规范接入，不需要改宿主。

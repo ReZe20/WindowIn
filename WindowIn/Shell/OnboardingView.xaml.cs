@@ -511,6 +511,19 @@ internal sealed partial class OnboardingView : UserControl
         }
     }
 
+    private async void OnRefreshMarketClick(object sender, RoutedEventArgs e)
+    {
+        await VM.LoadMarketAsync(force: true);
+    }
+
+    private async void OnInstallMarketPluginClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string id })
+        {
+            await VM.InstallMarketAsync(id);
+        }
+    }
+
     private void OnOpenPluginFolderClick(object sender, RoutedEventArgs e)
     {
         try

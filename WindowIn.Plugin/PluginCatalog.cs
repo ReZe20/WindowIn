@@ -11,7 +11,7 @@ namespace WindowIn;
 
 /// <summary>
 /// 插件市场目录里的一条（<c>registry.json</c> / <c>tagged.json</c> 的 <c>plugins</c> 数组项）。
-/// 字段口径见 <c>WinDouYin/plugins</c> 仓的 README。
+/// 字段口径见 <c>WindowIn-community/WindowIn-plugin</c> 仓的 README。
 /// </summary>
 public sealed class PluginCatalogEntry
 {
@@ -99,7 +99,7 @@ internal sealed class PluginCatalogFile
 internal sealed partial class PluginCatalogJsonContext : JsonSerializerContext;
 
 /// <summary>
-/// 插件市场目录客户端：读目录仓（<c>WinDouYin/plugins</c>）的 <c>registry.json</c>（人工收录）与
+/// 插件市场目录客户端：读目录仓（<c>WindowIn-community/WindowIn-plugin</c>）的 <c>registry.json</c>（人工收录）与
 /// <c>tagged.json</c>（GitHub topic <c>windowin-plugin</c> 自动发现），合并过滤后给界面列出来；
 /// 安装 = 下载 Release 里的插件 zip → 校 sha256 → 校 manifest → 走 <see cref="PluginHost.InstallAndSwitchAsync"/>。
 ///
@@ -113,13 +113,13 @@ public static partial class PluginCatalog
     /// <summary>目录覆盖环境变量：一个 JSON 地址（放最前），或 <c>off</c> 不联网。</summary>
     public const string EnvCatalog = "WINDOWIN_PLUGIN_CATALOG";
 
-    public const string RegistryUrl = "https://raw.githubusercontent.com/WinDouYin/plugins/main/registry.json";
+    public const string RegistryUrl = "https://raw.githubusercontent.com/WindowIn-community/WindowIn-plugin/main/registry.json";
 
-    public const string TaggedUrl = "https://raw.githubusercontent.com/WinDouYin/plugins/dist/tagged.json";
+    public const string TaggedUrl = "https://raw.githubusercontent.com/WindowIn-community/WindowIn-plugin/dist/tagged.json";
 
-    public const string RegistryMirrorUrl = "https://cdn.jsdelivr.net/gh/WinDouYin/plugins@main/registry.json";
+    public const string RegistryMirrorUrl = "https://cdn.jsdelivr.net/gh/WindowIn-community/WindowIn-plugin@main/registry.json";
 
-    public const string TaggedMirrorUrl = "https://cdn.jsdelivr.net/gh/WinDouYin/plugins@dist/tagged.json";
+    public const string TaggedMirrorUrl = "https://cdn.jsdelivr.net/gh/WindowIn-community/WindowIn-plugin@dist/tagged.json";
 
     private static readonly TimeSpan MaxAge = TimeSpan.FromHours(48);
 

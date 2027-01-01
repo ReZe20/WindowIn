@@ -114,7 +114,7 @@ $env:WINDOUYIN_PLUGIN_DIRS = "C:\tmp\my-plugin"
 | --- | --- |
 | `PluginManifest.cs` | `plugin.json` 模型 + 源生成 JSON 上下文 |
 | `PluginHost.cs` | 搜索目录、manifest 校验、ALC 加载、契约版本握手、状态 |
-| `PluginCatalog.cs` | 插件市场目录客户端：读 `WinDouYin/plugins` 的 `registry.json` + `tagged.json`、过滤校验、下载 zip 并校 sha256 后走 `InstallAndSwitchAsync` |
+| `PluginCatalog.cs` | 插件市场目录客户端：读 `WindowIn-community/WindowIn-plugin` 的 `registry.json` + `tagged.json`、过滤校验、下载 zip 并校 sha256 后走 `InstallAndSwitchAsync` |
 | `DouyinBoot.cs` | 组合根 `Attach()`：插件优先，否则 `StubFeed` |
 | `StubFeed.cs` | 空实现（`IDouyinFeed` 全部回空/回失败），无插件时的兜底 |
 | `DevPluginCopy.targets` | 私有开发仓构建后把插件拷进输出目录 `plugins\` |
@@ -137,18 +137,18 @@ $env:WINDOUYIN_PLUGIN_DIRS = "C:\tmp\my-plugin"
 
 ## 插件市场（PluginCatalog）
 
-向导「安装内容插件」页的「插件市场」列表：读目录仓 `WinDouYin/plugins` 的两份文件，合并后列出可装的插件，点「安装/更新」下载 zip → 校 sha256 → 校 manifest → 走 `PluginHost.InstallAndSwitchAsync` 装入并热切换。
+向导「安装内容插件」页的「插件市场」列表：读目录仓 `WindowIn-community/WindowIn-plugin` 的两份文件，合并后列出可装的插件，点「安装/更新」下载 zip → 校 sha256 → 校 manifest → 走 `PluginHost.InstallAndSwitchAsync` 装入并热切换。
 
 - `registry.json`（`main` 分支，人工收录，`community: false`）：官方推荐列表，可直接写下载地址与 sha256；
 - `tagged.json`（`dist` 分支，每小时重建，`community: true`）：GitHub topic `windowin-plugin` 下仓库的自动发现列表（`scripts/tagged.mjs` 读仓库根目录的 `plugin.json` 与最新 Release 的 `<id>-<version>.zip` 资产）；
-- 读取顺序：环境变量 `WINDOWIN_PLUGIN_CATALOG`（一个目录 JSON 地址，放最前；`off` = 不联网）→ `raw.githubusercontent.com/WinDouYin/plugins/…` → jsDelivr 国内镜像；`tagged.json` 的 `generated` 超过 48 小时视为过期；
+- 读取顺序：环境变量 `WINDOWIN_PLUGIN_CATALOG`（一个目录 JSON 地址，放最前；`off` = 不联网）→ `raw.githubusercontent.com/WindowIn-community/WindowIn-plugin/…` → jsDelivr 国内镜像；`tagged.json` 的 `generated` 超过 48 小时视为过期；
 - 条目过滤：`id`/`kind`/`repo` 合法、下载地址是同一 repo 的 GitHub Release 资产（`https://github.com/<owner>/<repo>/releases/download/…`，可选 `apiUrl` 为资产 API 地址）、契约版本等于 `DouyinPluginContract.Version`（缺省按 1）、`sha256` 有值必须是 64 位十六进制；
-- 私有仓的插件（官方 `WinDouYin/windouyin` 就是）：匿名下载会 404；环境变量 `WINDOWIN_GITHUB_TOKEN`（或 `GITHUB_TOKEN`）有 GitHub 令牌时改走条目的 `apiUrl`（`Accept: application/octet-stream`）；
+- 私有仓的插件（官方 `WindowIn-community/windouyin` 就是）：匿名下载会 404；环境变量 `WINDOWIN_GITHUB_TOKEN`（或 `GITHUB_TOKEN`）有 GitHub 令牌时改走条目的 `apiUrl`（`Accept: application/octet-stream`）；
 - 第三方插件作者：把插件放进自己的公开 GitHub 仓库（根目录放 `plugin.json`）、仓库打 topic `windowin-plugin`、发 Release 带 `<id>-<version>.zip` 资产，等 `tagged.yml` 跑一轮就会出现在市场里（不用向目录仓提 PR）。
 
 ## 插件仓 Release 约定
 
-插件仓 [`WinDouYin/windouyin`](https://github.com/WinDouYin/windouyin) 发版时，一枚 Release 同时带：
+插件仓 [`WindowIn-community/windouyin`](https://github.com/WindowIn-community/windouyin) 发版时，一枚 Release 同时带：
 
 1. **未修改的官方 WindowIn 发行包**（安装器或免安装目录，与插件二进制版本对得上）；
 2. 插件目录 `plugins\WinDouYin.Douyin\`（`plugin.json` + `WinDouYin.Douyin.dll` + 其私有依赖 `WindowIn.Core.dll` 等）；

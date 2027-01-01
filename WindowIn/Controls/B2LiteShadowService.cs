@@ -18,7 +18,7 @@ namespace WindowIn.Controls;
 /// EOF; this class never blocks the render loop and never keeps per-frame stats
 /// in memory.
 /// </summary>
-public sealed class B2LiteShadowService : IDisposable
+public sealed partial class B2LiteShadowService : IDisposable
 {
     private Process? _process;
     private CancellationTokenSource? _cancel;

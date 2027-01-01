@@ -144,7 +144,7 @@ public sealed class D3d11CropAnalyzer : ID3d11CropAnalyzer
 /// present in the D3D11 cache and stores successful results there; the playback
 /// path reads the same cache on Open.
 /// </summary>
-public sealed class D3d11CropPrecomputeQueue : IDisposable
+public sealed partial class D3d11CropPrecomputeQueue : IDisposable
 {
     private readonly ID3d11CropAnalyzer _analyzer;
     private readonly JsonD3d11CropCacheStore _store;

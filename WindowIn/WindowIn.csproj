@@ -412,7 +412,7 @@
   <Target Name="BuildCppPlayer" BeforeTargets="PrepareForBuild"
           Condition="'$(UseCppPlayer)' == 'true' and '$(DesignTimeBuild)' != 'true' and !Exists('$(MSBuildProjectDirectory)\..\cpp\build\windouyin_player.dll')">
     <Exec WorkingDirectory="$(MSBuildProjectDirectory)\..\cpp"
-          Command=".\build.bat --target windouyin_player" />
+          Command="call &quot;$(MSBuildProjectDirectory)\..\cpp\build.bat&quot; --target windouyin_player" />
   </Target>
 
         <!-- P4.5b: 有已构建的 C++ NVDEC worker 时随应用输出；源文件由 tools/nvdec-worker/build.bat 生成。 -->

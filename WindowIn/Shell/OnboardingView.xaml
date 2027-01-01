@@ -365,6 +365,123 @@
                                 </StackPanel>
                             </Border>
 
+                            <!-- 插件市场：目录仓（registry.json + tagged.json）里列出的插件；点安装 = 下载 zip → 校 sha256 → 装入并热切换 -->
+                            <Grid ColumnSpacing="8" Margin="0,4,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <FontIcon Glyph="&#xE719;" FontSize="16" />
+                                    <TextBlock Text="插件市场" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                                </StackPanel>
+                                <HyperlinkButton Grid.Column="1"
+                                                 Content="刷新"
+                                                 Click="OnRefreshMarketClick"
+                                                 IsEnabled="{x:Bind VM.MarketRefreshEnabled, Mode=OneWay}" />
+                            </Grid>
+
+                            <TextBlock Text="{x:Bind VM.MarketStatusText, Mode=OneWay}"
+                                       Visibility="{x:Bind VM.MarketStatusVisibility, Mode=OneWay}"
+                                       Style="{StaticResource CaptionTextBlockStyle}"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                       TextWrapping="Wrap" />
+
+                            <ItemsRepeater ItemsSource="{x:Bind VM.MarketPlugins, Mode=OneWay}"
+                                           Visibility="{x:Bind VM.MarketListVisibility, Mode=OneWay}">
+                                <ItemsRepeater.ItemTemplate>
+                                    <DataTemplate x:DataType="models:PluginMarketItem">
+                                        <Border Style="{StaticResource OnboardingCardStyle}" Margin="0,0,0,8">
+                                            <Grid ColumnSpacing="12">
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="Auto" />
+                                                    <RowDefinition Height="Auto" />
+                                                    <RowDefinition Height="Auto" />
+                                                    <RowDefinition Height="Auto" />
+                                                </Grid.RowDefinitions>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <Border Grid.RowSpan="4"
+                                                        Width="40" Height="40"
+                                                        CornerRadius="10"
+                                                        Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                                        VerticalAlignment="Center">
+                                                    <Grid>
+                                                        <Image Source="{x:Bind IconSource}"
+                                                               Stretch="UniformToFill"
+                                                               Visibility="{x:Bind IconVisibility}" />
+                                                        <FontIcon Glyph="&#xEA86;"
+                                                                  FontSize="20"
+                                                                  Visibility="{x:Bind GlyphVisibility}" />
+                                                    </Grid>
+                                                </Border>
+                                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                                    <TextBlock Text="{x:Bind Name}"
+                                                               Style="{StaticResource BodyStrongTextBlockStyle}" />
+                                                    <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                                            CornerRadius="6"
+                                                            Padding="6,1"
+                                                            VerticalAlignment="Center">
+                                                        <TextBlock Text="{x:Bind BadgeText}"
+                                                                   Style="{StaticResource CaptionTextBlockStyle}" />
+                                                    </Border>
+                                                </StackPanel>
+                                                <TextBlock Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2"
+                                                           Margin="0,3,0,5"
+                                                           Text="{x:Bind Description}"
+                                                           Style="{StaticResource CaptionTextBlockStyle}"
+                                                           TextWrapping="Wrap" />
+                                                <TextBlock Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2"
+                                                           Text="{x:Bind MetaText}"
+                                                           Style="{StaticResource CaptionTextBlockStyle}"
+                                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                           TextWrapping="Wrap" />
+                                                <TextBlock Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2"
+                                                           Margin="0,4,0,0"
+                                                           Text="{x:Bind StateText}"
+                                                           Visibility="{x:Bind StateVisibility}"
+                                                           Style="{StaticResource CaptionTextBlockStyle}"
+                                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                <ItemsRepeater Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2"
+                                                               Margin="0,6,0,0"
+                                                               ItemsSource="{x:Bind Capabilities}"
+                                                               Visibility="{x:Bind CapabilityVisibility}">
+                                                    <ItemsRepeater.Layout>
+                                                        <StackLayout Orientation="Horizontal" Spacing="6" />
+                                                    </ItemsRepeater.Layout>
+                                                    <ItemsRepeater.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                                                    CornerRadius="6"
+                                                                    Padding="7,2">
+                                                                <TextBlock Text="{Binding}"
+                                                                           Style="{StaticResource CaptionTextBlockStyle}" />
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </ItemsRepeater.ItemTemplate>
+                                                </ItemsRepeater>
+                                                <StackPanel Grid.Column="2" Grid.RowSpan="4"
+                                                            Spacing="4"
+                                                            VerticalAlignment="Center">
+                                                    <TextBlock Text="{x:Bind VersionLabel}"
+                                                               HorizontalAlignment="Right"
+                                                               Style="{StaticResource CaptionTextBlockStyle}"
+                                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                    <Button Content="{x:Bind ActionLabel}"
+                                                            HorizontalAlignment="Right"
+                                                            Tag="{x:Bind Id}"
+                                                            Click="OnInstallMarketPluginClick"
+                                                            IsEnabled="{x:Bind CanInstall}" />
+                                                </StackPanel>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsRepeater.ItemTemplate>
+                            </ItemsRepeater>
+
                             <InfoBar IsOpen="{x:Bind VM.HasBackendError, Mode=OneWay}"
                                      Severity="Error"
                                      Message="{x:Bind VM.BackendError, Mode=OneWay}" />

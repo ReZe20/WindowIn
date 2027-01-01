@@ -59,6 +59,10 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     private bool _disposed;
     private bool _backendBusy;
     private string? _backendError;
+    private bool _marketBusy;
+    private bool _marketLoaded;
+    private string? _marketStatus;
+    private IReadOnlyList<PluginCatalogEntry> _marketEntries = [];
     private bool _loginRequested;
     private bool _loginBusy;
     private bool _suppressAvatarCache;
@@ -85,6 +89,10 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         _step = backendOnly ? OnboardingStep.Backend : startStep;
         ReloadInstalledPlugins();
         RefreshLoginPlugins();
+        if (_step == OnboardingStep.Backend)
+        {
+            _ = LoadMarketAsync();
+        }
     }
 
     public event Action<OnboardingStep>? StepChanged;
@@ -172,6 +180,22 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
     public bool HasBackendError => !string.IsNullOrEmpty(_backendError);
 
     public Visibility BackendErrorVisibility => ToVisibility(HasBackendError);
+
+    /// <summary>插件市场列表（目录仓里列出的插件 + 本机安装状态）。</summary>
+    public ObservableCollection<PluginMarketItem> MarketPlugins { get; } = [];
+
+    public bool HasMarketPlugins => MarketPlugins.Count > 0;
+
+    public Visibility MarketListVisibility => ToVisibility(HasMarketPlugins);
+
+    /// <summary>市场状态行（加载中 / 拉不到目录 / 没有插件）；有列表时为空。</summary>
+    public string MarketStatusText => _marketStatus ?? "";
+
+    public Visibility MarketStatusVisibility => ToVisibility(!string.IsNullOrWhiteSpace(_marketStatus));
+
+    public bool IsMarketBusy => _marketBusy;
+
+    public bool MarketRefreshEnabled => !_marketBusy && !_backendBusy;
 
     public Visibility HeroWelcomeIconVisibility => ToVisibility(IsBackend);
 
@@ -905,6 +929,134 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasInstalledBackendPlugins));
         OnPropertyChanged(nameof(BackendInstalledListVisibility));
         OnPropertyChanged(nameof(BackendStatusCardVisibility));
+        RebuildMarketItems();
+    }
+
+    /// <summary>拉插件市场目录（首次或强制刷新）；拉不到只更新状态行，不抛异常。</summary>
+    public async Task LoadMarketAsync(bool force = false)
+    {
+        if (_disposed || _marketBusy || (_marketLoaded && !force))
+        {
+            return;
+        }
+
+        _marketBusy = true;
+        _marketStatus = "正在获取插件市场列表…";
+        RaiseMarketProperties();
+        try
+        {
+            IReadOnlyList<PluginCatalogEntry> entries = await PluginCatalog.LoadAsync().ConfigureAwait(true);
+            if (_disposed)
+            {
+                return;
+            }
+
+            _marketEntries = entries;
+            _marketLoaded = true;
+            RebuildMarketItems();
+            _marketStatus = entries.Count == 0
+                ? "插件市场暂时没有可用的插件（或目录暂时访问不到）。"
+                : "";
+        }
+        catch (Exception ex)
+        {
+            _marketStatus = "获取插件市场列表失败：" + ex.Message;
+            App.Log("向导：获取插件市场列表失败 · " + ex.Message);
+        }
+        finally
+        {
+            _marketBusy = false;
+            RaiseMarketProperties();
+        }
+    }
+
+    /// <summary>从插件市场安装一枚插件：下载 zip → 校 sha256 → 校 manifest → 装入并热切换。</summary>
+    public async Task InstallMarketAsync(string pluginId)
+    {
+        if (_backendBusy || string.IsNullOrWhiteSpace(pluginId))
+        {
+            return;
+        }
+
+        PluginCatalogEntry? entry = _marketEntries.FirstOrDefault(
+            e => string.Equals(e.Id, pluginId, StringComparison.OrdinalIgnoreCase));
+        if (entry is null)
+        {
+            return;
+        }
+
+        _backendBusy = true;
+        _backendError = null;
+        RaiseBackendProperties();
+        try
+        {
+            await PluginCatalog.InstallAsync(entry).ConfigureAwait(true);
+            App.Log($"向导：从插件市场安装 {entry.Id} v{entry.Version} 完成");
+        }
+        catch (Exception ex)
+        {
+            _backendError = ex.Message;
+            App.Log("向导：从插件市场安装失败 · " + ex.Message);
+        }
+        finally
+        {
+            _backendBusy = false;
+            ReloadInstalledPlugins();
+            RefreshLoginPlugins();
+            RaiseBackendProperties();
+        }
+    }
+
+    /// <summary>按当前目录条目 + 已安装插件重建市场列表（安装/删除/刷新后调用）。</summary>
+    private void RebuildMarketItems()
+    {
+        var installed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (BackendPluginCandidate candidate in DouyinBoot.ListBackendPlugins())
+        {
+            installed[candidate.Id] = candidate.Version;
+        }
+
+        MarketPlugins.Clear();
+        foreach (PluginCatalogEntry entry in _marketEntries)
+        {
+            installed.TryGetValue(entry.Id, out string? have);
+            bool same = !string.IsNullOrEmpty(have)
+                && string.Equals(have, entry.Version, StringComparison.OrdinalIgnoreCase);
+            MarketPlugins.Add(new PluginMarketItem
+            {
+                Id = entry.Id,
+                Name = entry.Name,
+                Author = entry.Author ?? "",
+                Version = entry.Version,
+                Description = string.IsNullOrWhiteSpace(entry.SummaryText) ? "该插件没有介绍。" : entry.SummaryText,
+                BadgeText = entry.Community ? "社区" : "官方",
+                MetaText = string.Join(" · ", new[]
+                {
+                    string.IsNullOrWhiteSpace(entry.Author) ? "" : "作者：" + entry.Author,
+                    entry.Stars > 0 ? $"★ {entry.Stars}" : "",
+                    entry.Size > 0 ? $"{entry.Size / 1024.0:0.#} KB" : "",
+                }.Where(static s => s.Length > 0)),
+                StateText = string.IsNullOrEmpty(have)
+                    ? ""
+                    : same ? $"已安装 v{have}" : $"已安装 v{have} · 可更新到 v{entry.Version}",
+                ActionLabel = string.IsNullOrEmpty(have) ? "安装" : same ? "已安装" : "更新",
+                CanInstall = !same,
+                Capabilities = BackendPluginChoice.MapCapabilities(entry.Capabilities),
+                IconUrl = entry.Icon ?? "",
+            });
+        }
+
+        RaiseMarketProperties();
+    }
+
+    private void RaiseMarketProperties()
+    {
+        OnPropertyChanged(nameof(HasMarketPlugins));
+        OnPropertyChanged(nameof(MarketListVisibility));
+        OnPropertyChanged(nameof(MarketStatusText));
+        OnPropertyChanged(nameof(MarketStatusVisibility));
+        OnPropertyChanged(nameof(IsMarketBusy));
+        OnPropertyChanged(nameof(MarketRefreshEnabled));
     }
 
     public void SelectPlaybackPreset(string? tag)
@@ -986,6 +1138,7 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(NextEnabled));
         OnPropertyChanged(nameof(NextLabel));
         OnPropertyChanged(nameof(SkipLabel));
+        OnPropertyChanged(nameof(MarketRefreshEnabled));
     }
 
     private void SetStep(OnboardingStep step)
@@ -996,6 +1149,11 @@ public sealed partial class OnboardingViewModel : ObservableObject, IDisposable
         }
 
         _step = step;
+        if (step == OnboardingStep.Backend)
+        {
+            _ = LoadMarketAsync();
+        }
+
         if (step == OnboardingStep.Login)
         {
             _loginRequested = false;

@@ -75,7 +75,7 @@ public sealed class BackendPluginChoice
         _ => kind,
     };
 
-    private static IReadOnlyList<string> MapCapabilities(IReadOnlyList<string>? keys)
+    internal static IReadOnlyList<string> MapCapabilities(IReadOnlyList<string>? keys)
     {
         if (keys is null || keys.Count == 0)
         {
